@@ -10,6 +10,12 @@ One invocation = one run. Everything lands in a single output folder
   summary.txt   run info, time taken per benchmark, and the result tables
 --bench accepts one name, a comma-separated list, or "all".
 
+Memory policy (--mem-policy):
+  bind       : memory forced onto the memory node (numactl --membind) in every case (default)
+  firsttouch : no --membind; pages go to the node of the thread that first touches them, and
+               kernel NUMA balancing (AutoNUMA) can act. 'local' = --cpunodebind only,
+               'cfs'/'migr'/'custom' run unbound. 'remote' is not meaningful and is skipped.
+
 Selectable cases (-c / --cases):
   local  : numactl --cpunodebind=MEM --membind=MEM (ideal upper bound)
   remote : numactl --cpunodebind=REM --membind=MEM (interconnect penalty bound)
@@ -120,7 +126,7 @@ def collect_env():
 VMSTAT_KEYS = {
     "hint_faults": "numa_hint_faults",
     "pages_migrated": "numa_pages_migrated",
-    "task_migrated": "numa_task_migrated",
+    "pte_updates": "numa_pte_updates",
 }
 
 
@@ -144,11 +150,29 @@ class PlacementSampler(threading.Thread):
     state R (running or runnable), looks up the CPU they last ran on.
     """
 
-    def __init__(self, pid, cpu2node, mem_node, interval=0.1):
+    def __init__(self, pid, cpu2node, mem_node, interval=0.1, sample_mem=False):
         super().__init__(daemon=True)
         self.pid, self.cpu2node, self.mem_node, self.interval = pid, cpu2node, mem_node, interval
+        self.sample_mem = sample_mem
         self._stop_ev = threading.Event()
         self.samples = self.active = self.on_mem = 0
+        self.pages = {}  # node -> kB of anonymous memory (largest snapshot seen)
+
+    def _read_numa_maps(self):
+        pages = {}
+        try:
+            with open(f"/proc/{self.pid}/numa_maps") as f:
+                for line in f:
+                    if " anon=" not in line:
+                        continue
+                    m = re.search(r"kernelpagesize_kB=(\d+)", line)
+                    kb = int(m.group(1)) if m else 4
+                    for node, cnt in re.findall(r"\bN(\d+)=(\d+)", line):
+                        pages[int(node)] = pages.get(int(node), 0) + int(cnt) * kb
+        except OSError:
+            return
+        if sum(pages.values()) > sum(self.pages.values()):
+            self.pages = pages
 
     def run(self):
         task_dir = f"/proc/{self.pid}/task"
@@ -170,6 +194,8 @@ class PlacementSampler(threading.Thread):
                 self.active += 1
                 if node == self.mem_node:
                     self.on_mem += 1
+            if self.sample_mem and self.samples % 10 == 0:
+                self._read_numa_maps()
             self.samples += 1
             self._stop_ev.wait(self.interval)
 
@@ -179,10 +205,13 @@ class PlacementSampler(threading.Thread):
             self.join(timeout=2)
 
     def result(self):
+        tot = sum(self.pages.values())
+        mem_pct = 100.0 * self.pages.get(self.mem_node, 0) / tot if tot else None
         if not self.samples or not self.active:
-            return {"on_mem_pct": None, "avg_running": None}
+            return {"on_mem_pct": None, "avg_running": None, "pages_on_mem_node_pct": mem_pct}
         return {"on_mem_pct": 100.0 * self.on_mem / self.active,
-                "avg_running": self.active / self.samples}
+                "avg_running": self.active / self.samples,
+                "pages_on_mem_node_pct": mem_pct}
 
 
 SCX_STATE = "/sys/kernel/sched_ext/state"
@@ -224,7 +253,7 @@ def stop_sched(sp):
 
 
 def wrap_numactl(cmd, has_numactl, cpunode=None, memnode=None):
-    if not has_numactl:
+    if not has_numactl or (cpunode is None and memnode is None):
         return list(cmd)
     prefix = ["numactl"]
     if cpunode is not None:
@@ -336,7 +365,7 @@ def fmt_dur(sec):
 
 
 def run_case(name, bench_cmd, sched_cmd=None, wait_ready=False, env=None,
-             mem_node=None, cpu2node=None):
+             mem_node=None, cpu2node=None, sample_mem=False):
     print(f"==> Running [{name}]: {' '.join(bench_cmd)}", flush=True)
     system_wide = bool(sched_cmd) and not any("{PID}" in a for a in sched_cmd)
     proc = sched_proc = sampler = None
@@ -355,7 +384,7 @@ def run_case(name, bench_cmd, sched_cmd=None, wait_ready=False, env=None,
         if sched_cmd and not system_wide:
             sched_proc = start_sched(sched_cmd, proc.pid)
         if cpu2node and mem_node is not None:
-            sampler = PlacementSampler(proc.pid, cpu2node, mem_node)
+            sampler = PlacementSampler(proc.pid, cpu2node, mem_node, sample_mem=sample_mem)
             sampler.start()
         rest_out, _ = proc.communicate()
         vm1 = read_vmstat()
@@ -377,13 +406,14 @@ def run_case(name, bench_cmd, sched_cmd=None, wait_ready=False, env=None,
     if proc.returncode != 0:
         print(f"WARNING: benchmark exited with {proc.returncode}:\n{bench_out}")
 
-    extra = sampler.result() if sampler else {"on_mem_pct": None, "avg_running": None}
+    extra = sampler.result() if sampler else {"on_mem_pct": None, "avg_running": None,
+                                             "pages_on_mem_node_pct": None}
     for key, vkey in VMSTAT_KEYS.items():
         extra[key] = (vm1[vkey] - vm0[vkey]) if (vkey in vm0 and vkey in vm1) else None
     return bench_out, migr_stats, extra
 
 
-EXTRA_KEYS = ("on_mem_pct", "avg_running", "hint_faults", "pages_migrated", "task_migrated")
+EXTRA_KEYS = ("on_mem_pct", "avg_running", "pages_on_mem_node_pct", "hint_faults", "pages_migrated", "pte_updates")
 
 BENCHES = [
     "chase", "stream", "stream_st", "stream_omp",
@@ -442,18 +472,20 @@ def build_bench(args, bench, tmp_files):
 
 def build_cases(args, base_cmd, selected, has_numactl, n0, n1):
     cases = []
+    # --membind target; None = first-touch (let the kernel place pages where threads touch them)
+    mem = n0 if args.mem_policy == "bind" else None
     for c in selected:
         if c == "local":
-            cases.append(("local", wrap_numactl(base_cmd, has_numactl, cpunode=n0, memnode=n0), None))
+            cases.append(("local", wrap_numactl(base_cmd, has_numactl, cpunode=n0, memnode=mem), None))
         elif c == "remote":
             cases.append(("remote", wrap_numactl(base_cmd, has_numactl, cpunode=n1, memnode=n0), None))
         elif c == "cfs":
-            cases.append(("cfs", wrap_numactl(base_cmd, has_numactl, memnode=n0), None))
+            cases.append(("cfs", wrap_numactl(base_cmd, has_numactl, memnode=mem), None))
         elif c == "migr":
             for ms in args.intervals.split(","):
                 ms = ms.strip()
                 if ms:
-                    cases.append((f"migr_{ms}ms", wrap_numactl(base_cmd, has_numactl, memnode=n0),
+                    cases.append((f"migr_{ms}ms", wrap_numactl(base_cmd, has_numactl, memnode=mem),
                                   ["./migr/numa_migr", "-p", "{PID}", "-i", ms]))
         elif c == "custom":
             used = set()
@@ -464,7 +496,7 @@ def build_cases(args, base_cmd, selected, has_numactl, n0, n1):
                 while label in used:
                     label, i = f"{base}_{i}", i + 1
                 used.add(label)
-                cases.append((label, wrap_numactl(base_cmd, has_numactl, memnode=n0), argv))
+                cases.append((label, wrap_numactl(base_cmd, has_numactl, memnode=mem), argv))
     return cases
 
 
@@ -479,7 +511,8 @@ def run_bench(args, spec, selected, has_numactl, n0, n1, env):
             tag = f"{name} ({rep + 1}/{args.repeat})" if args.repeat > 1 else name
             r0 = time.monotonic()
             out, stats, extra = run_case(tag, bcmd, scmd, wait_ready=spec["wait_ready"], env=env,
-                                         mem_node=n0, cpu2node=cpu2node)
+                                         mem_node=n0, cpu2node=cpu2node,
+                                         sample_mem=(args.mem_policy == "firsttouch"))
             extras.append(extra)
             v, u = spec["parser"](out)
             reps.append({
@@ -520,8 +553,9 @@ def run_bench(args, spec, selected, has_numactl, n0, n1, env):
             "pct_local": f"{pct:.1f}%" if pct is not None else "-",
             **agg,
             "on_mem_pct": med_extra("on_mem_pct", 1), "avg_running": med_extra("avg_running", 1),
+            "pages_on_mem_node_pct": med_extra("pages_on_mem_node_pct", 1),
             "hint_faults": med_extra("hint_faults", 0), "pages_migrated": med_extra("pages_migrated", 0),
-            "task_migrated": med_extra("task_migrated", 0),
+            "pte_updates": med_extra("pte_updates", 0),
             "time_s": round(elapsed, 1),
         })
     return results, reps
@@ -530,19 +564,22 @@ def run_bench(args, spec, selected, has_numactl, n0, n1, env):
 def format_table(label, results, args, n0, n1):
     threads_info = f"threads={args.threads}" if args.threads else "threads=auto"
     lines = ["=" * 110,
-             f"Benchmark: {label} ({threads_info}, repeats={args.repeat}, mem_node={n0}, remote_node={n1})"]
+             f"Benchmark: {label} ({threads_info}, repeats={args.repeat}, mem_node={n0}, remote_node={n1}, mem_policy={args.mem_policy})"]
     multi = args.repeat > 1
+    ft = args.mem_policy == "firsttouch"
+    pg_h = f" {'PgOnMem%':>9}" if ft else ""
     if multi:
         lines.append(f"{'Case':<14} {'Median':>10} {'Min..Max':>17} {'Unit':<9} {'vs Local':>9} "
-                     f"{'Runs':>8} {'CPU_Mig':>8} {'Node_Mig':>9} {'Forced':>7} {'OnMem%':>7} {'Time':>9}")
+                     f"{'Runs':>8} {'CPU_Mig':>8} {'Node_Mig':>9} {'Forced':>7} {'OnMem%':>7}{pg_h} {'Time':>9}")
     else:
         lines.append(f"{'Case':<14} {'Score':>10} {'Unit':<9} {'vs Local':>9} "
-                     f"{'Runs':>8} {'CPU_Mig':>8} {'Node_Mig':>9} {'Forced':>7} {'OnMem%':>7} {'Time':>9}")
+                     f"{'Runs':>8} {'CPU_Mig':>8} {'Node_Mig':>9} {'Forced':>7} {'OnMem%':>7}{pg_h} {'Time':>9}")
     lines.append("-" * 110)
     for r in results:
         score = f"{r['value']:.4g}" if r["value"] is not None else "N/A"
+        pg_c = f" {str(r['pages_on_mem_node_pct']):>9}" if ft else ""
         tail = (f"{str(r['runs']):>8} {str(r['cpu_mig']):>8} {str(r['node_mig']):>9} "
-                f"{str(r['forced']):>7} {str(r['on_mem_pct']):>7} {fmt_dur(r['time_s']):>9}")
+                f"{str(r['forced']):>7} {str(r['on_mem_pct']):>7}{pg_c} {fmt_dur(r['time_s']):>9}")
         if multi:
             rng = f"{r['min']:.4g}..{r['max']:.4g}" if r["min"] is not None else "-"
             lines.append(f"{r['case']:<14} {score:>10} {rng:>17} {r['unit']:<9} {r['pct_local']:>9} {tail}")
@@ -563,7 +600,7 @@ def write_summary(path, info, records, args, n0, n1, finished):
     out.append(f"total time : {fmt_dur(total)}")
     out.append(f"host/kernel: {info['host']} / {info['kernel']}")
     out.append(f"nodes      : {info['nodes']}  (mem_node={n0}, remote_node={n1})")
-    out.append(f"settings   : threads={args.threads or 'auto'} repeats={args.repeat} cases={info['cases']}")
+    out.append(f"settings   : threads={args.threads or 'auto'} repeats={args.repeat} cases={info['cases']} mem_policy={args.mem_policy}")
     out.append(f"command    : {info['cmdline']}")
     out.append("")
     out.append("Environment")
@@ -619,6 +656,10 @@ def main():
                     help="Worker threads (sets OMP_NUM_THREADS and DuckDB threads; default: all CPUs)")
     ap.add_argument("--repeat", type=int, default=1,
                     help="Repetitions per case; reports median (default: 1)")
+    ap.add_argument("--mem-policy", choices=["bind", "firsttouch"], default="bind",
+                    help="bind: force memory onto the memory node in every case (default). "
+                         "firsttouch: no --membind; pages go where threads first touch them and "
+                         "kernel NUMA balancing can act ('remote' case is skipped)")
     ap.add_argument("--mem-node", type=int, default=None,
                     help="NUMA node to bind memory & local CPU to (default: first online node)")
     ap.add_argument("--remote-node", type=int, default=None,
@@ -678,7 +719,7 @@ def main():
         sys.exit("No cases selected")
     if "all" in raw_cases:
         selected = ["local"]
-        if len(nodes) >= 2:
+        if len(nodes) >= 2 and args.mem_policy == "bind":
             selected.append("remote")
         selected.append("cfs")
         if len(nodes) >= 2 and args.intervals.strip():
@@ -693,6 +734,9 @@ def main():
                 sys.exit(f"Unknown case '{c}'. Valid: local, remote, cfs, migr, custom, all")
         selected = raw_cases
 
+    if args.mem_policy == "firsttouch" and "remote" in selected:
+        sys.exit("Case 'remote' is not meaningful with --mem-policy firsttouch (memory follows the "
+                 "CPUs). Use local/cfs/migr/custom.")
     if "custom" in selected and not args.sched:
         sys.exit("Case 'custom' requires --sched \"...\"")
     if "migr" in selected and not args.intervals.strip():
@@ -761,6 +805,7 @@ def main():
                     "bench": rec["label"], "threads": args.threads or "auto", "repeats": args.repeat,
                     "mem_node": n0, "remote_node": n1, "host": info["host"], "kernel": info["kernel"],
                     "numa_balancing": info["env"]["numa_balancing"], "smt": info["env"]["smt_active"],
+                    "mem_policy": args.mem_policy,
                 }
                 append_csv(csv_path, meta, rec["results"])
                 append_csv(runs_path, meta, reps)

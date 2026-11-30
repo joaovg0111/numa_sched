@@ -111,14 +111,18 @@ sudo nohup ./bench.py --bench all --threads 16 --repeat 3 > /dev/null 2>&1 < /de
 | `remote` | `--cpunodebind=1 --membind=0` | All threads on the other node. Worst-case locality |
 | `cfs` | `--membind=0`, no CPU pinning | **Stock Linux scheduler: the baseline a NUMA-aware scheduler has to beat.** (On kernels ≥ 6.6 the fair class is EEVDF; the label `cfs` is historical) |
 | `migr` | `--membind=0` under `numa_migr`, swept over `-i` intervals (ms) | Stressor: forced cross-node hopping every *N* ms. Expected to be slower than `cfs` |
-| `custom` | `--membind=0` under your `--sched` command | Your scheduler under test |
+| `custom_<name>` | `--membind=0` under each `--sched` command (repeatable) | Schedulers under test, e.g. your own, `scx_simple`, `scx_rusty` |
 
 `migr` and `custom` use `--membind=0` without `--cpunodebind`, so memory stays on node 0 while the CPU affinity mask stays open for the eBPF scheduler to place threads on any node.
+
+`--sched` commands containing `{PID}` (like `numa_migr -p {PID}`) are attached to the running benchmark. Commands **without** `{PID}` are treated as **system-wide** schedulers (`scx_simple`, `scx_rusty`, ...): `bench.py` starts them first, waits until `/sys/kernel/sched_ext/state` reads `enabled`, then starts the benchmark, and stops the scheduler afterwards. Case names are `custom_<binary name>`.
 
 ### Reading the results
 
 - **`vs Local`** is relative to the `local` median (for time-based metrics it is inverted, so higher is always better). Values above 100% are possible: `local` confines all threads to one node's CPUs, while `cfs` can also use the other node's cores and cache.
 - **`migr_0ms`** (interval 0) does *not* mean "CFS without forced migration". `numa_migr` keeps each target thread on the CPU it already had and never rebalances, so this case mostly measures where threads happened to be placed. Treat it as a "sched_ext with no load balancing" control.
+- **`OnMem%`** is the share of time the benchmark's runnable threads were on the memory node's CPUs (sampled every 100 ms from `/proc/<pid>/task/*/stat`). It shows *why* a result is what it is: `local` should be about 100%, `remote` about 0%, and `cfs` reveals where the default scheduler really put the threads. For benchmarks without a startup "ready" marker the sample includes the initialization phase.
+- **`hint_faults`, `pages_migrated`, `pte_updates`** (in the CSVs) are deltas of the system-wide `/proc/vmstat` counters `numa_hint_faults`, `numa_pages_migrated` and `numa_pte_updates` (pages the NUMA scanner marked for hinting faults) during each run. If they stay near zero, kernel NUMA balancing did nothing for that workload. They are system-wide, so run on an otherwise idle machine.
 - **Medians can hide bimodal results.** For single-threaded benchmarks the default scheduler sometimes lands on the remote node; check `Min..Max` or `runs.csv`.
 
 ---
@@ -129,7 +133,7 @@ sudo nohup ./bench.py --bench all --threads 16 --repeat 3 > /dev/null 2>&1 < /de
 
 | File | Content |
 | :-- | :-- |
-| `summary.txt` | Run info, **time taken per benchmark**, and the result tables |
+| `summary.txt` | Run info, **environment** (kernel, CPU model, SMT, `numa_balancing`, THP, governor, per-node CPUs/memory/distances), **time taken per benchmark**, and the result tables |
 | `results.csv` | One row per case: median, min, max, `vs Local`, migration stats, time, plus metadata (`run_id`, `bench`, `threads`, `kernel`, ...) |
 | `runs.csv` | One row per repetition (raw value, migration stats, time). Use this for mean/min/max/std |
 | `full_run.log` | Everything printed to the console plus the raw output of every benchmark and scheduler run |
@@ -162,6 +166,10 @@ sudo ./bench.py --bench chase -s 1024 -t 15 -c local,remote,migr -i 0,100,20,5,1
 
 # Test a custom NUMA-aware scheduler against local and cfs
 sudo ./bench.py --bench duckdb_tpch -c local,cfs,custom --sched "./my_sched -p {PID}"
+
+# Compare against existing sched_ext schedulers (system-wide, started automatically)
+sudo ./bench.py --bench all --threads 16 --repeat 3 -c local,cfs,custom \
+  --sched scx_simple --sched scx_rusty --outdir results/scx_baselines
 
 # Arbitrary external benchmark command
 sudo ./bench.py --cmd "./benchmark/ext/XSBench/openmp-threading/XSBench -s XL -p 5000000" \
