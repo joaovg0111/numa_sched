@@ -36,7 +36,7 @@ USER_LDLIBS := $(shell pkg-config --libs libbpf 2>/dev/null || echo -lbpf) \
                -lelf -lz -lpthread
 
 
-.PHONY: all clean run check topo check-kfuncs
+.PHONY: all clean run check topo check-kfuncs test
 .DELETE_ON_ERROR:
 
 all: check $(TARGET)
@@ -69,6 +69,9 @@ topo: topo_tool
 
 topo_tool: topo.c topo_tool.c topo.h scx_numa.h
 	$(CC) -g -O2 -Wall topo.c topo_tool.c -o $@
+
+test: topo_tool
+	tests/test_topo.sh
 
 check-kfuncs:
 	@for f in scx_bpf_select_cpu_dfl scx_bpf_dsq_insert scx_bpf_dsq_insert_vtime \

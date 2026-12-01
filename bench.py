@@ -8,7 +8,9 @@ One invocation = one run. Everything lands in a single output folder
   runs.csv      one row per repetition (raw values; use this for mean/min/max/std)
   full_run.log  everything printed to the console + raw output of every run
   summary.txt   run info, time taken per benchmark, and the result tables
---bench accepts one name, a comma-separated list, or "all".
+--bench accepts one name, a comma-separated list, or "all" (the NUMA/throughput set).
+The token "sched" expands to the scheduler-regression set (sched_msg, sched_pipe, schbench):
+those run unbound (no numactl) and only support the cfs and custom cases.
 
 Memory policy (--mem-policy):
   bind       : memory forced onto the memory node (numactl --membind) in every case (default)
@@ -18,12 +20,17 @@ Memory policy (--mem-policy):
 
 Selectable cases (-c / --cases):
   local  : numactl --cpunodebind=MEM --membind=MEM (ideal upper bound)
-  remote : numactl --cpunodebind=REM --membind=MEM (interconnect penalty bound)
+  remote : numactl --cpunodebind=REM --membind=MEM (interconnect penalty bound). REM is the
+           nearest other node by SLIT distance unless --remote-node is given.
+  remote_far : like remote, but REM is the farthest node by SLIT distance (only on machines
+           where some node is farther than the nearest one, e.g. a 4-socket ring)
   cfs    : numactl --membind=MEM (stock Linux CFS)
   migr   : numactl --membind=MEM + numa_migr -i <ms> (for each interval in -i)
   custom : numactl --membind=MEM + each --sched command (repeatable). A command without
            {PID} is treated as a system-wide scheduler (e.g. scx_simple, scx_rusty): it is
            started first and the benchmark begins once sched_ext reports 'enabled'.
+           A command may be labelled: --sched "numa_stats=./numa/scx_numa -a" (case name
+           'custom_numa_stats' instead of 'custom_<basename>').
   all    : local, remote (if >=2 nodes), cfs, migr (if >=2 nodes & -i set), custom (if --sched set)
 """
 
@@ -57,6 +64,36 @@ def discover_nodes():
             nodes.append(nid)
     return sorted(nodes)
 
+
+
+def node_distances(nodes):
+    """{node: {other_node: SLIT distance}} from sysfs."""
+    dist = {}
+    for n in nodes:
+        try:
+            with open(f"/sys/devices/system/node/node{n}/distance") as f:
+                vals = [int(x) for x in f.read().split()]
+        except (OSError, ValueError):
+            vals = []
+        dist[n] = {m: vals[m] for m in nodes if m < len(vals)}
+    return dist
+
+
+def pick_remote_nodes(nodes, n0, dist=None):
+    """(nearest other node, farthest other node or None) by distance from n0.
+    Ties go to the lowest node id. 'far' is None when no node is strictly farther
+    than the nearest one (e.g. 2-node machines, fully-connected topologies)."""
+    if dist is None:
+        dist = node_distances(nodes)
+    d = dist.get(n0, {})
+    others = [n for n in nodes if n != n0]
+    if not others:
+        return n0, None
+    near = min(others, key=lambda n: (d.get(n, 10 ** 6), n))
+    far = max(others, key=lambda n: (d.get(n, -1), -n))
+    if d.get(far, -1) <= d.get(near, 10 ** 6):
+        far = None
+    return near, far
 
 
 def read_first(path, default="n/a"):
@@ -307,6 +344,23 @@ def parse_duckdb(stdout):
     return sum(float(t) for t in times), "sec"
 
 
+def parse_perf_messaging(stdout):
+    m = re.search(r"Total time:\s+([\d.]+)\s*\[sec\]", stdout)
+    return (float(m.group(1)), "sec") if m else (None, None)
+
+
+def parse_perf_pipe(stdout):
+    m = re.search(r"([\d.]+)\s+ops/sec", stdout)
+    return (float(m.group(1)), "ops/s") if m else (None, None)
+
+
+def parse_schbench(stdout):
+    """p99 wakeup latency (usec) from the LAST report block (schbench prints one per interval)."""
+    vals = re.findall(
+        r"Wakeup Latencies percentiles[^\n]*\n(?:[^\n]*\n)*?[ \t]*\*?[ \t]*99\.0th:\s+(\d+)", stdout)
+    return (float(vals[-1]), "usec") if vals else (None, None)
+
+
 def parse_migr_stats(stdout):
     lines = re.findall(
         r"(?:FINAL\s+)?runs=(\d+)\s+cpu_mig=(\d+)\s+node_mig=(\d+)\s+forced=(\d+)",
@@ -420,6 +474,9 @@ BENCHES = [
     "gapbs_pr", "gapbs_bfs", "gapbs_cc", "gapbs_sssp",
     "xsbench", "duckdb_tpch",
 ]
+# Scheduler-regression benches (milestone gates L5). Unbound: no numactl, cfs/custom cases only.
+SCHED_BENCHES = ["sched_msg", "sched_pipe", "schbench"]
+MSG_GROUPS, MSG_LOOPS, PIPE_LOOPS = 16, 1000, 1000000
 GAPBS_N = {"gapbs_pr": ("pr", "15"), "gapbs_bfs": ("bfs", "30"),
            "gapbs_cc": ("cc", "15"), "gapbs_sssp": ("sssp", "15")}
 
@@ -467,6 +524,25 @@ def build_bench(args, bench, tmp_files):
         return dict(label=bench,
                     cmd=["./benchmark/ext/XSBench/openmp-threading/XSBench", "-s", "large"],
                     parser=parse_xsbench, wait_ready=False, lower=False)
+    if bench in ("sched_msg", "sched_pipe"):
+        if not shutil.which("perf"):
+            raise RuntimeError("'perf' not found (apt install linux-tools-common linux-tools-$(uname -r))")
+        if bench == "sched_msg":
+            cmd = ["perf", "bench", "sched", "messaging", "-g", str(MSG_GROUPS), "-l", str(MSG_LOOPS)]
+            return dict(label=bench, cmd=cmd, parser=parse_perf_messaging,
+                        wait_ready=False, lower=True, system=True)
+        cmd = ["perf", "bench", "sched", "pipe", "-l", str(PIPE_LOOPS)]
+        return dict(label=bench, cmd=cmd, parser=parse_perf_pipe,
+                    wait_ready=False, lower=False, system=True)
+    if bench == "schbench":
+        exe = "./benchmark/ext/schbench/schbench"
+        if not os.path.exists(exe):
+            raise RuntimeError(f"{exe} missing (run: make -C benchmark schbench)")
+        workers = args.threads or os.cpu_count() or 1
+        cmd = [exe, "-m", "2", "-t", str(max(1, workers // 2)), "-r", str(args.sched_secs),
+               "-w", "5", "-i", str(args.sched_secs)]
+        return dict(label=bench, cmd=cmd, parser=parse_schbench,
+                    wait_ready=False, lower=True, system=True)
     raise ValueError(f"unknown bench {bench}")
 
 
@@ -479,6 +555,8 @@ def build_cases(args, base_cmd, selected, has_numactl, n0, n1):
             cases.append(("local", wrap_numactl(base_cmd, has_numactl, cpunode=n0, memnode=mem), None))
         elif c == "remote":
             cases.append(("remote", wrap_numactl(base_cmd, has_numactl, cpunode=n1, memnode=n0), None))
+        elif c == "remote_far":
+            cases.append(("remote_far", wrap_numactl(base_cmd, has_numactl, cpunode=args.far_node, memnode=n0), None))
         elif c == "cfs":
             cases.append(("cfs", wrap_numactl(base_cmd, has_numactl, memnode=mem), None))
         elif c == "migr":
@@ -490,8 +568,9 @@ def build_cases(args, base_cmd, selected, has_numactl, n0, n1):
         elif c == "custom":
             used = set()
             for sc in args.sched:
-                argv = shlex.split(sc)
-                label = base = "custom_" + os.path.basename(argv[0])
+                lm = re.match(r"^([A-Za-z0-9_.-]+)=(.+)$", sc)
+                argv = shlex.split(lm.group(2) if lm else sc)
+                label = base = "custom_" + (lm.group(1) if lm else os.path.basename(argv[0]))
                 i = 2
                 while label in used:
                     label, i = f"{base}_{i}", i + 1
@@ -504,7 +583,17 @@ def run_bench(args, spec, selected, has_numactl, n0, n1, env):
     results, reps = [], []
     local_val = None
     cpu2node = cpu_to_node_map()
-    for name, bcmd, scmd in build_cases(args, spec["cmd"], selected, has_numactl, n0, n1):
+    case_args = args
+    if spec.get("system"):
+        # scheduler-regression bench: unbound, no placement sampling, cfs/custom only
+        case_args = argparse.Namespace(**vars(args))
+        case_args.mem_policy = "firsttouch"
+        cpu2node = None
+        skipped = [c for c in selected if c not in ("cfs", "custom")]
+        selected = [c for c in selected if c in ("cfs", "custom")]
+        if skipped:
+            print(f"[info] {spec['label']}: unbound bench, skipping cases {','.join(skipped)}", flush=True)
+    for name, bcmd, scmd in build_cases(case_args, spec["cmd"], selected, has_numactl, n0, n1):
         vals, units, stats_list, extras = [], [], [], []
         t0 = time.monotonic()
         for rep in range(args.repeat):
@@ -564,7 +653,7 @@ def run_bench(args, spec, selected, has_numactl, n0, n1, env):
 def format_table(label, results, args, n0, n1):
     threads_info = f"threads={args.threads}" if args.threads else "threads=auto"
     lines = ["=" * 110,
-             f"Benchmark: {label} ({threads_info}, repeats={args.repeat}, mem_node={n0}, remote_node={n1}, mem_policy={args.mem_policy})"]
+             f"Benchmark: {label} ({threads_info}, repeats={args.repeat}, mem_node={n0}, remote_node={n1}, far_node={getattr(args, 'far_node', None)}, mem_policy={args.mem_policy})"]
     multi = args.repeat > 1
     ft = args.mem_policy == "firsttouch"
     pg_h = f" {'PgOnMem%':>9}" if ft else ""
@@ -599,7 +688,7 @@ def write_summary(path, info, records, args, n0, n1, finished):
     out.append(f"status     : {'complete' if finished else 'INCOMPLETE (still running or aborted)'}")
     out.append(f"total time : {fmt_dur(total)}")
     out.append(f"host/kernel: {info['host']} / {info['kernel']}")
-    out.append(f"nodes      : {info['nodes']}  (mem_node={n0}, remote_node={n1})")
+    out.append(f"nodes      : {info['nodes']}  (mem_node={n0}, remote_node={n1}, far_node={getattr(args, 'far_node', None)})")
     out.append(f"settings   : threads={args.threads or 'auto'} repeats={args.repeat} cases={info['cases']} mem_policy={args.mem_policy}")
     out.append(f"command    : {info['cmdline']}")
     out.append("")
@@ -638,8 +727,8 @@ def main():
     global LOG_FH
     ap = argparse.ArgumentParser(description="NUMA scheduler benchmark suite")
     ap.add_argument("--bench", default="gapbs_pr",
-                    help="Workload name, comma-separated list, or 'all'. Valid: "
-                         + ", ".join(BENCHES) + " (ignored if --cmd is set; default: gapbs_pr)")
+                    help="Workload name, comma-separated list, 'all' (NUMA set) or 'sched' (regression set). Valid: "
+                         + ", ".join(BENCHES + SCHED_BENCHES) + " (ignored if --cmd is set; default: gapbs_pr)")
     ap.add_argument("--cmd", default=None,
                     help="External benchmark command, e.g. './benchmark/ext/gapbs/cc -g 23 -n 10'")
     ap.add_argument("--regex",
@@ -651,7 +740,7 @@ def main():
     ap.add_argument("--wait-ready", action="store_true",
                     help="Wait for stdout line containing 'ready' before attaching scheduler")
     ap.add_argument("-c", "--cases", default="all",
-                    help="Comma-separated cases: local,remote,cfs,migr,custom, or all (default: all)")
+                    help="Comma-separated cases: local,remote,remote_far,cfs,migr,custom, or all (default: all)")
     ap.add_argument("--threads", type=int, default=None,
                     help="Worker threads (sets OMP_NUM_THREADS and DuckDB threads; default: all CPUs)")
     ap.add_argument("--repeat", type=int, default=1,
@@ -663,7 +752,9 @@ def main():
     ap.add_argument("--mem-node", type=int, default=None,
                     help="NUMA node to bind memory & local CPU to (default: first online node)")
     ap.add_argument("--remote-node", type=int, default=None,
-                    help="NUMA node for the 'remote' baseline CPU binding (default: next online node)")
+                    help="NUMA node for the 'remote' baseline CPU binding (default: nearest other node by distance)")
+    ap.add_argument("--sched-secs", type=int, default=20,
+                    help="Runtime in seconds of the schbench scheduler-regression bench (default: 20)")
     ap.add_argument("-s", "--size", type=int, default=1024, help="membench size MB")
     ap.add_argument("-t", "--duration", type=int, default=15, help="membench duration s")
     ap.add_argument("-w", "--warmup", type=int, default=2, help="membench warmup s")
@@ -685,13 +776,17 @@ def main():
 
     if args.cmd:
         bench_list = ["__cmd__"]
-    elif args.bench.strip() == "all":
-        bench_list = list(BENCHES)
     else:
-        bench_list = [b.strip() for b in args.bench.split(",") if b.strip()]
-        for b in bench_list:
-            if b not in BENCHES:
-                sys.exit(f"Unknown bench '{b}'. Valid: {', '.join(BENCHES)}, all")
+        bench_list = []
+        for b in [x.strip() for x in args.bench.split(",") if x.strip()]:
+            if b == "all":
+                bench_list += BENCHES
+            elif b == "sched":
+                bench_list += SCHED_BENCHES
+            elif b in BENCHES or b in SCHED_BENCHES:
+                bench_list.append(b)
+            else:
+                sys.exit(f"Unknown bench '{b}'. Valid: {', '.join(BENCHES + SCHED_BENCHES)}, all, sched")
         if not bench_list:
             sys.exit("No benchmark selected")
 
@@ -710,10 +805,10 @@ def main():
             sys.exit(f"--remote-node {args.remote_node} not in online nodes: {nodes}")
         n1 = args.remote_node
     else:
-        others = [n for n in nodes if n != n0]
-        n1 = others[0] if others else n0
+        n1 = pick_remote_nodes(nodes, n0)[0]
+    args.far_node = pick_remote_nodes(nodes, n0)[1]
 
-    valid_cases = {"local", "remote", "cfs", "migr", "custom"}
+    valid_cases = {"local", "remote", "remote_far", "cfs", "migr", "custom"}
     raw_cases = [c.strip() for c in args.cases.split(",") if c.strip()]
     if not raw_cases:
         sys.exit("No cases selected")
@@ -721,6 +816,8 @@ def main():
         selected = ["local"]
         if len(nodes) >= 2 and args.mem_policy == "bind":
             selected.append("remote")
+            if args.far_node is not None:
+                selected.append("remote_far")
         selected.append("cfs")
         if len(nodes) >= 2 and args.intervals.strip():
             selected.append("migr")
@@ -731,17 +828,20 @@ def main():
     else:
         for c in raw_cases:
             if c not in valid_cases:
-                sys.exit(f"Unknown case '{c}'. Valid: local, remote, cfs, migr, custom, all")
+                sys.exit(f"Unknown case '{c}'. Valid: local, remote, remote_far, cfs, migr, custom, all")
         selected = raw_cases
 
-    if args.mem_policy == "firsttouch" and "remote" in selected:
+    if "remote_far" in selected and args.far_node is None:
+        sys.exit("Case 'remote_far' needs a node strictly farther than the nearest remote node "
+                 f"(nodes={nodes}); this topology has none")
+    if args.mem_policy == "firsttouch" and ("remote" in selected or "remote_far" in selected):
         sys.exit("Case 'remote' is not meaningful with --mem-policy firsttouch (memory follows the "
                  "CPUs). Use local/cfs/migr/custom.")
     if "custom" in selected and not args.sched:
         sys.exit("Case 'custom' requires --sched \"...\"")
     if "migr" in selected and not args.intervals.strip():
         sys.exit("Case 'migr' requires non-empty -i/--intervals")
-    if ("remote" in selected or "migr" in selected) and len(nodes) < 2:
+    if ("remote" in selected or "remote_far" in selected or "migr" in selected) and len(nodes) < 2:
         sys.exit(f"Cases 'remote'/'migr' require >= 2 NUMA nodes, found: {nodes}")
 
     has_numactl = shutil.which("numactl") is not None
@@ -803,7 +903,7 @@ def main():
                 meta = {
                     "run_id": run_id, "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
                     "bench": rec["label"], "threads": args.threads or "auto", "repeats": args.repeat,
-                    "mem_node": n0, "remote_node": n1, "host": info["host"], "kernel": info["kernel"],
+                    "mem_node": n0, "remote_node": n1, "far_node": args.far_node, "host": info["host"], "kernel": info["kernel"],
                     "numa_balancing": info["env"]["numa_balancing"], "smt": info["env"]["smt_active"],
                     "mem_policy": args.mem_policy,
                 }

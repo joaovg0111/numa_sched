@@ -5,6 +5,11 @@ migr/numa_migr
 *.skel.h
 vmlinux.h
 
+# ---- numa (scx_numa) ----
+numa/build/
+numa/scx_numa
+numa/topo_tool
+
 # ---- benchmark binaries ----
 benchmark/membench
 benchmark/stream
