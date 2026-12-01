@@ -21,22 +21,23 @@ regressing general workloads. M1 only proves the framework is free.
 
     scx_numa.bpf.c   scheduler (BPF)          scx_numa.h   types shared by BPF and userspace
     scx_numa.c       loader and stats         topo.c/.h    sysfs topology (testable without BPF)
-    topo_tool.c      prints the topology      tests/       fake-sysfs fixtures and tests
+    topo_tool.c      prints the topology      selftest/    fake-sysfs fixtures and tests
 
 ## Everyday commands
 
-    make -C numa topo && ./numa/topo_tool     # topology only, no BPF toolchain
-    make -C numa check-kfuncs                  # kfuncs present in this kernel?
-    make -C numa                               # build ./numa/scx_numa
+    make -C schedulers/numa topo && ./schedulers/numa/topo_tool     # topology only, no BPF toolchain
+    make -C schedulers/numa check-kfuncs                  # kfuncs present in this kernel?
+    make -C schedulers/numa                    # build schedulers/numa/scx_numa
     make test                                  # unit/functional tests, no root needed
-    sudo ./numa/scx_numa -a -v -i 1            # run with live stats
-    sudo scripts/run_matrix.sh m1              # M1 gate + throughput comparison
-    scripts/compare.py results/4n/m1_sched --subject custom_numa --vs cfs --vs custom_simple \
+    sudo ./schedulers/numa/scx_numa -a -v -i 1            # run with live stats
+    sudo tools/run_matrix.sh m1                # M1 gate + throughput comparison (runs in the background)
+    tools/compare.py results/4n/m1_sched --subject custom_numa --vs cfs --vs custom_simple \
         --gate custom_simple --tol 0.05
 
 ## Working rules
 
 - `make test` must pass before a milestone is committed; one commit (and tag, e.g. `m1`) per milestone.
 - Gate numbers come from `scripts/compare.py` on a bench.py results folder; paired within one run.
-- Results folders are not committed (see `.gitignore`); keep `results/4n/manifest.txt` with them.
+- Results go to `results/<N>n/<stage>/` (N = NUMA nodes of the host), are not committed, and come with `manifest.txt`.
+- Before starting milestone N+1: `make -C schedulers/numa snapshot TAG=mN`, then run the new stages with `PREV_BIN=schedulers/numa/bin/scx_numa-mN` so every run is paired with the previous milestone.
 - New policy goes behind a rodata switch where practical so a milestone can be compared with its predecessor.

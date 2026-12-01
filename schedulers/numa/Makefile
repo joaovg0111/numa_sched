@@ -36,7 +36,7 @@ USER_LDLIBS := $(shell pkg-config --libs libbpf 2>/dev/null || echo -lbpf) \
                -lelf -lz -lpthread
 
 
-.PHONY: all clean run check topo check-kfuncs test
+.PHONY: all clean run check topo check-kfuncs test snapshot
 .DELETE_ON_ERROR:
 
 all: check $(TARGET)
@@ -71,7 +71,13 @@ topo_tool: topo.c topo_tool.c topo.h scx_numa.h
 	$(CC) -g -O2 -Wall topo.c topo_tool.c -o $@
 
 test: topo_tool
-	tests/test_topo.sh
+	selftest/test_topo.sh
+
+# Keep a named copy of the current binary so later milestones can be compared against it:
+#   make snapshot TAG=m1   ->   bin/scx_numa-m1   (use with PREV_BIN in tools/run_matrix.sh)
+snapshot: $(TARGET)
+	@test -n "$(TAG)" || { echo "usage: make snapshot TAG=m1"; exit 1; }
+	@mkdir -p bin && cp $(TARGET) bin/scx_numa-$(TAG) && echo "saved bin/scx_numa-$(TAG)"
 
 check-kfuncs:
 	@for f in scx_bpf_select_cpu_dfl scx_bpf_dsq_insert scx_bpf_dsq_insert_vtime \

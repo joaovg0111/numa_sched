@@ -1,9 +1,0 @@
-[submodule "benchmark/ext/gapbs"]
-	path = benchmark/ext/gapbs
-	url = https://github.com/sbeamer/gapbs.git
-[submodule "benchmark/ext/XSBench"]
-	path = benchmark/ext/XSBench
-	url = https://github.com/ANL-CESAR/XSBench.git
-[submodule "schedulers/--force"]
-	path = schedulers/--force
-	url = https://github.com/sched-ext/scx

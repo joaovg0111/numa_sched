@@ -12,18 +12,23 @@ def cpulist(cpus):
     return ",".join(str(c) for c in cpus)
 
 
+def put(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+
+
 def build(root, nodes, dist, siblings):
     """nodes: {id: [cpus]} (empty list = memory-only node); dist: {id: [row]}; siblings: {cpu: [cpus]}"""
     for n, cpus in nodes.items():
         d = f"{root}/sys/devices/system/node/node{n}"
         os.makedirs(d)
-        open(d + "/cpulist", "w").write(cpulist(cpus) + "\n")
-        open(d + "/distance", "w").write(" ".join(map(str, dist[n])) + "\n")
+        put(d + "/cpulist", cpulist(cpus) + "\n")
+        put(d + "/distance", " ".join(map(str, dist[n])) + "\n")
     for cpus in nodes.values():
         for c in cpus:
             d = f"{root}/sys/devices/system/cpu/cpu{c}/topology"
             os.makedirs(d)
-            open(d + "/thread_siblings_list", "w").write(cpulist(siblings[c]) + "\n")
+            put(d + "/thread_siblings_list", cpulist(siblings[c]) + "\n")
 
 
 def smt_pairs(ncpu, half):

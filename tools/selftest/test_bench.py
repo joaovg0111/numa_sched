@@ -4,7 +4,7 @@ import importlib.util
 import os
 import unittest
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 spec = importlib.util.spec_from_file_location("bench", os.path.join(ROOT, "bench.py"))
 bench = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bench)
@@ -15,7 +15,7 @@ RING = {0: {0: 10, 1: 20, 2: 30, 3: 20}, 1: {0: 20, 1: 10, 2: 20, 3: 30},
 
 class Parsers(unittest.TestCase):
     def test_schbench_uses_last_block_wakeup_p99(self):
-        with open(os.path.join(ROOT, "tests/fixtures/schbench.txt")) as f:
+        with open(os.path.join(ROOT, "tools/selftest/fixtures/schbench.txt")) as f:
             v, u = bench.parse_schbench(f.read())
         self.assertEqual(u, "usec")
         self.assertEqual(v, 29408.0)
@@ -73,12 +73,12 @@ class Cases(unittest.TestCase):
         return argparse.Namespace(**base)
 
     def test_labels_and_remote_far(self):
-        a = self.args(sched=["numa_stats=./numa/scx_numa -a", "scx_simple", "./numa/scx_numa"])
+        a = self.args(sched=["numa_stats=./schedulers/numa/scx_numa -a", "scx_simple", "./schedulers/numa/scx_numa"])
         cases = bench.build_cases(a, ["x"], ["remote", "remote_far", "cfs", "custom"], False, 0, 1)
         self.assertEqual([c[0] for c in cases],
                          ["remote", "remote_far", "cfs", "custom_numa_stats",
                           "custom_scx_simple", "custom_scx_numa"])
-        self.assertEqual(cases[-3][2], ["./numa/scx_numa", "-a"])
+        self.assertEqual(cases[-3][2], ["./schedulers/numa/scx_numa", "-a"])
 
     def test_option_with_equals_is_not_a_label(self):
         a = self.args(sched=["./sched --opt=1"])

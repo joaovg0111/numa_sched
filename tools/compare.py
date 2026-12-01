@@ -12,10 +12,10 @@ Exit code: 0 all gated cells pass (or no gate given), 1 a gated cell failed, 2 n
 
 Examples:
   # M1: our overhead vs scx_simple must stay within 5%
-  scripts/compare.py results/4n/m1_sched --subject custom_numa --vs cfs --vs custom_simple \\
+  tools/compare.py results/4n/m1_sched --subject custom_numa --vs cfs --vs custom_simple \\
       --gate custom_simple --tol 0.05
   # M3 style: never below best(local, cfs) - 3%
-  scripts/compare.py results/4n/m3_t* --subject custom_numa --vs local --vs cfs \\
+  tools/compare.py results/4n/m3_t* --subject custom_numa --vs local --vs cfs \\
       --gate local,cfs --tol 0.03
 """
 import argparse

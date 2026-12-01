@@ -32,27 +32,15 @@ stream_omp: stream.c
 
 $(GAPBS_DIR)/Makefile:
 	@mkdir -p ext
-	@if git -C .. submodule status benchmark/$(GAPBS_DIR) >/dev/null 2>&1; then \
-		git -C .. submodule update --init --recursive benchmark/$(GAPBS_DIR); \
-	else \
-		git clone --depth 1 $(GAPBS_URL) $(GAPBS_DIR); \
-	fi
+	git clone --depth 1 $(GAPBS_URL) $(GAPBS_DIR)
 
 $(XSBENCH_DIR)/openmp-threading/Makefile:
 	@mkdir -p ext
-	@if git -C .. submodule status benchmark/$(XSBENCH_DIR) >/dev/null 2>&1; then \
-		git -C .. submodule update --init --recursive benchmark/$(XSBENCH_DIR); \
-	else \
-		git clone --depth 1 $(XSBENCH_URL) $(XSBENCH_DIR); \
-	fi
+	git clone --depth 1 $(XSBENCH_URL) $(XSBENCH_DIR)
 
 $(SCHBENCH_DIR)/Makefile:
 	@mkdir -p ext
-	@if git -C .. submodule status benchmark/$(SCHBENCH_DIR) >/dev/null 2>&1; then \
-		git -C .. submodule update --init --recursive benchmark/$(SCHBENCH_DIR); \
-	else \
-		git clone --depth 1 $(SCHBENCH_URL) $(SCHBENCH_DIR); \
-	fi
+	git clone --depth 1 $(SCHBENCH_URL) $(SCHBENCH_DIR)
 
 $(DUCKDB_EXT)/.tpch_installed:
 	@mkdir -p $(DUCKDB_DIR) $(DUCKDB_EXT)

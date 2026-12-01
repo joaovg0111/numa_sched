@@ -1,14 +1,14 @@
-# ---- migr (eBPF / sched_ext) ----
-migr/build/
-migr/numa_migr
+# ---- schedulers (eBPF / sched_ext) ----
+schedulers/migr/build/
+schedulers/migr/numa_migr
 *.bpf.o
 *.skel.h
 vmlinux.h
 
-# ---- numa (scx_numa) ----
-numa/build/
-numa/scx_numa
-numa/topo_tool
+schedulers/numa/build/
+schedulers/numa/scx_numa
+schedulers/numa/topo_tool
+schedulers/numa/bin/
 
 # ---- benchmark binaries ----
 benchmark/membench

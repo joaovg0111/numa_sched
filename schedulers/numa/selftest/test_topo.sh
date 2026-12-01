@@ -8,7 +8,7 @@ fail=0
 
 check() {   # check <fixture> <expected line fragment>...
 	local fx=$1; shift
-	python3 tests/mkfake.py "$fx" "$tmp/$fx" || { echo "FAIL $fx: fixture"; fail=1; return; }
+	python3 selftest/mkfake.py "$fx" "$tmp/$fx" || { echo "FAIL $fx: fixture"; fail=1; return; }
 	local out; out=$(SCX_NUMA_SYSROOT="$tmp/$fx" ./topo_tool 2>&1)
 	for want in "$@"; do
 		if ! grep -qF -- "$want" <<<"$out"; then

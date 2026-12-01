@@ -29,7 +29,7 @@ Selectable cases (-c / --cases):
   custom : numactl --membind=MEM + each --sched command (repeatable). A command without
            {PID} is treated as a system-wide scheduler (e.g. scx_simple, scx_rusty): it is
            started first and the benchmark begins once sched_ext reports 'enabled'.
-           A command may be labelled: --sched "numa_stats=./numa/scx_numa -a" (case name
+           A command may be labelled: --sched "numa_stats=./schedulers/numa/scx_numa -a" (case name
            'custom_numa_stats' instead of 'custom_<basename>').
   all    : local, remote (if >=2 nodes), cfs, migr (if >=2 nodes & -i set), custom (if --sched set)
 """
@@ -564,7 +564,7 @@ def build_cases(args, base_cmd, selected, has_numactl, n0, n1):
                 ms = ms.strip()
                 if ms:
                     cases.append((f"migr_{ms}ms", wrap_numactl(base_cmd, has_numactl, memnode=mem),
-                                  ["./migr/numa_migr", "-p", "{PID}", "-i", ms]))
+                                  ["./schedulers/migr/numa_migr", "-p", "{PID}", "-i", ms]))
         elif c == "custom":
             used = set()
             for sc in args.sched:

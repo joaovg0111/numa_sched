@@ -6,7 +6,7 @@ A Linux `sched_ext` (eBPF) NUMA-aware CPU scheduler project.
 
 The project is in **Phase 1 (benchmarking and baseline groundwork)**. Before the NUMA-aware scheduler itself is implemented, this repository provides:
 
-1. **`numa_migr`** (`migr/`): a deliberately NUMA-oblivious `sched_ext` scheduler that forces a target process (`tgid`) to hop round-robin across NUMA nodes every *N* ms. It is a stressor that simulates worst-case cross-node migration cost and records CPU/node migration telemetry. It is **not** a candidate scheduler.
+1. **`numa_migr`** (`schedulers/migr/`): a deliberately NUMA-oblivious `sched_ext` scheduler that forces a target process (`tgid`) to hop round-robin across NUMA nodes every *N* ms. It is a stressor that simulates worst-case cross-node migration cost and records CPU/node migration telemetry. It is **not** a candidate scheduler.
 2. **Benchmark suite** (`benchmark/`): microbenchmarks and standard multi-threaded workloads covering memory latency, memory bandwidth, irregular graph traversal, random DRAM lookups and analytical SQL.
 3. **Evaluation harness** (`bench.py`): runs any workload under hardware bounds (`local`, `remote`), the stock Linux scheduler (`cfs`), controlled migration (`migr`) and pluggable custom schedulers (`custom`), and writes everything to one results folder.
 
@@ -17,7 +17,7 @@ The project is in **Phase 1 (benchmarking and baseline groundwork)**. Before the
 - [x] Standard workloads (GAPBS, XSBench, DuckDB TPC-H)
 - [x] `bench.py` harness: selectable cases, per-run results folder (CSV, log, summary), `--sched` hook
 - [ ] Baseline NUMA sensitivity characterization on multi-socket hardware
-- [ ] NUMA-aware `sched_ext` scheduler (per-node DSQs, locality-preserving placement, load balancing)
+- [ ] NUMA-aware `sched_ext` scheduler (per-node DSQs, locality-preserving placement, load balancing): in progress in `schedulers/numa/` (milestones and gates in its README)
 - [ ] Phase 2 workloads (multi-process / client-server, e.g. Memcached + `memtier_benchmark`)
 
 ---
@@ -26,20 +26,18 @@ The project is in **Phase 1 (benchmarking and baseline groundwork)**. Before the
 
 ```text
 .
-├── Makefile              # Top-level build (migr + benchmarks)
-├── bench.py              # Benchmark harness
-├── run.sh                # Quick manual demo: membench chase, optionally under numa_migr
-├── migr/
-│   ├── Makefile
-│   ├── numa_migr.bpf.c   # sched_ext BPF scheduler (round-robin NUMA hopping)
-│   └── numa_migr.c       # Userspace loader, topology parser, stats reporter
-├── benchmark/
-│   ├── Makefile          # Builds local benchmarks, fetches external suites
-│   ├── membench.c        # Pointer-chasing latency / streaming bandwidth microbenchmark
-│   ├── stream.c          # McCalpin STREAM (single-threaded and OpenMP builds)
-│   ├── tpch.sql          # DuckDB TPC-H workload (SF=3)
-│   └── ext/              # External suites (GAPBS, XSBench, DuckDB CLI), created by make
-└── results/              # Output of bench.py (git-ignored)
+├── Makefile                  # build everything; `make test`
+├── bench.py                  # benchmark harness (entry point)
+├── benchmark/                # workloads under test (code only)
+│   ├── Makefile, membench.c, stream.c, tpch.sql
+│   └── ext/                  # GAPBS, XSBench, schbench, DuckDB CLI (created by `make fetch`)
+├── schedulers/
+│   ├── migr/                 # numa_migr stressor (+ demo.sh)
+│   └── numa/                 # scx_numa, the NUMA-aware scheduler (see its README)
+│       └── selftest/         # topology tests on fake sysfs trees
+├── tools/                    # run_matrix.sh, detach.sh, compare.py, host_threads.py
+│   └── selftest/             # unit tests of bench.py and the tools (no hardware needed)
+└── results/<N>n/<stage>/     # outputs (git-ignored): 2n = 2-node host, 4n = 4-node host
 ```
 
 ## Requirements
@@ -57,14 +55,51 @@ sudo apt install clang llvm libbpf-dev libelf-dev zlib1g-dev \
 ## Building
 
 ```bash
-git clone --recurse-submodules <repo-url>
+git clone <repo-url>
 cd numa_sched
 make
 ```
 
 `make` compiles `numa_migr`, `membench`, `stream` and `stream_omp`, builds GAPBS and XSBench, and downloads the DuckDB CLI with its `tpch` extension.
 
-Offline servers: run `git clone --recurse-submodules` and `make fetch` on a connected machine, copy the directory to the target server, then run `make`.
+Offline servers: run `git clone` and `make fetch` on a connected machine, copy the directory to the target server, then run `make`.
+
+### Results layout
+
+`tools/run_matrix.sh` writes to `results/<N>n/<stage>/`, where `N` is the number of NUMA nodes of the host,
+so a 2-node and a 4-node machine never mix. Each milestone `mN` adds its own stage folders next to the
+previous ones, which is what makes milestones comparable:
+
+```text
+results/4n/
+├── baseline_t8 ... baseline_t64, baseline_st     # local / remote / remote_far / cfs
+├── m1_sched, m1_t8 ... m1_t64                    # milestone 1
+├── m2_sched, m2_t8 ... m2_t64                    # milestone 2, same benches and thread counts
+├── logs/                                         # one log per background stage
+└── manifest.txt                                  # kernel, git revision, repeats per stage
+```
+
+`tools/compare.py` turns a folder into speedup ratios and a pass/fail gate; `PREV_BIN` adds the previous
+milestone's binary as a paired case, so each run also reports improvement or degradation against it.
+
+### Long runs
+
+Stages started through `tools/run_matrix.sh` detach themselves (new session + `nohup`), so an ssh
+disconnect does not kill them. Follow and control them with:
+
+```bash
+sudo tools/run_matrix.sh m1        # returns immediately, prints the log path
+tools/run_matrix.sh status         # running/finished, log tail, current sched_ext scheduler
+tools/run_matrix.sh stop
+```
+
+For an ad-hoc command: `tools/detach.sh results/adhoc.log sudo ./bench.py --bench gapbs_pr --outdir results/x`.
+
+### Tests
+
+`make test` runs the unit and functional tests (topology parsing on fake sysfs trees, `bench.py` parsers
+and helpers, `compare.py`, `run_matrix.sh` against stubs). They need no root and no NUMA hardware;
+performance measurements are what `benchmark/` and `bench.py` are for.
 
 ---
 

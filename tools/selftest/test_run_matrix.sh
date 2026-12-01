@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# tools/run_matrix.sh against stub bench.py/compare.py: argument construction, results layout,
+# gates, detaching and status. No root, no hardware, no BPF toolchain.
+set -u
+here=$(cd "$(dirname "$0")/.." && pwd)        # tools/
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/tools" "$tmp/schedulers/numa" "$tmp/bin"
+cp "$here"/run_matrix.sh "$here"/detach.sh "$here"/host_threads.py "$tmp/tools/"
+printf '#!/bin/bash\necho "BENCH $*"\nsleep "${STUB_SLEEP:-0}"\n' > "$tmp/bench.py"
+printf 'import sys\nprint("COMPARE", *sys.argv[1:])\n' > "$tmp/tools/compare.py"
+printf '#!/bin/bash\n' | tee "$tmp/schedulers/numa/scx_numa" "$tmp/bin/scx_simple" "$tmp/prev_bin" >/dev/null
+chmod +x "$tmp"/bench.py "$tmp"/tools/compare.py "$tmp"/schedulers/numa/scx_numa "$tmp"/bin/scx_simple "$tmp"/prev_bin
+fail=0
+
+rm_() { # rm_ <env assignments...> -- <stage>   (foreground, root check off)
+	local envs=()
+	while [[ $1 != -- ]]; do envs+=("$1"); shift; done; shift
+	env PATH="$tmp/bin:$PATH" RUN_MATRIX_FOREGROUND=1 RUN_MATRIX_NO_ROOT_CHECK=1 THREADS="8 16" \
+		OUT="$tmp/out$RANDOM" "${envs[@]}" "$tmp/tools/run_matrix.sh" "$@" 2>&1
+}
+expect() { # expect <name> <output> <fragment>...
+	local name=$1 out=$2; shift 2
+	for want in "$@"; do
+		grep -qF -- "$want" <<<"$out" || { echo "FAIL $name: missing '$want'"; sed 's/^/    /' <<<"$out"; fail=1; return; }
+	done
+	echo "ok   $name"
+}
+
+out=$(rm_ -- m1-sched)
+expect m1-sched "$out" "--bench sched --repeat 10 -c cfs,custom --sched simple=scx_simple" \
+	"numa=./schedulers/numa/scx_numa" "numa_stats=./schedulers/numa/scx_numa -a" \
+	"--gate custom_simple --tol 0.05" "m1_sched"
+out=$(rm_ -- m1-throughput)
+expect m1-throughput "$out" "--threads 8" "--threads 16" "-c local,cfs,custom" "m1_t8" "m1_t16"
+grep -qF -- "--gate" <<<"$out" && { echo "FAIL m1-throughput: unexpected gate"; fail=1; }
+out=$(rm_ PREV_BIN="$tmp/prev_bin" -- m2)
+expect m2-prev "$out" "prev=$tmp/prev_bin" "--vs custom_prev" "m2_sched" "m2_t16"
+out=$(rm_ -- m3-throughput)
+expect m3-gate "$out" "--gate local,cfs --tol 0.03"
+out=$(rm_ STATS=0 -- baseline)
+expect baseline "$out" "-c local,remote,remote_far,cfs" "baseline_t8"
+out=$(env PATH="$tmp/bin:$PATH" RUN_MATRIX_FOREGROUND=1 THREADS=8 "$tmp/tools/run_matrix.sh" baseline-st 2>&1)
+expect default-layout "$out" "results/" "n/baseline_st"
+rm -rf "$tmp/results"
+out=$(rm_ -- m1-sched); sec=$(rm_ OUT=/nonexistent/x -- bogus); expect bad-stage "$sec" "tools/run_matrix.sh"
+
+# detaching: returns immediately, keeps running, status sees it, log gets the output
+o="$tmp/outd"
+res=$(env PATH="$tmp/bin:$PATH" RUN_MATRIX_NO_ROOT_CHECK=1 THREADS=8 OUT="$o" STUB_SLEEP=2 "$tmp/tools/run_matrix.sh" baseline-st 2>&1)
+expect detach-start "$res" "started in background" "survives ssh disconnect"
+st=$(env OUT="$o" "$tmp/tools/run_matrix.sh" status 2>&1); expect detach-status "$st" "running   baseline-st"
+sleep 3.5
+st=$(env OUT="$o" "$tmp/tools/run_matrix.sh" status 2>&1); expect detach-finished "$st" "finished  baseline-st" "done: baseline-st"
+log=$(ls "$o"/logs/*.log | head -1); expect detach-log "$(cat "$log")" "BENCH --bench chase,stream,stream_st"
+
+# a stage that needs root must refuse before detaching
+out=$(env PATH="$tmp/bin:$PATH" OUT="$tmp/outr" "$tmp/tools/run_matrix.sh" m1-sched 2>&1)
+if [[ $EUID -ne 0 ]]; then expect needs-root "$out" "run with sudo"; else echo "skip needs-root (running as root)"; fi
+exit $fail
