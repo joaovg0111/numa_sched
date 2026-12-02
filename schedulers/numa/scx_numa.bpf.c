@@ -1,5 +1,5 @@
 /*
- * scx_numa (milestone M2: follow memory).
+ * scx_numa (milestone M3: M2 + spill).
  *
  * M1 gave: one vtime-ordered DSQ per NUMA node, nearest-first stealing, stats.
  * M2 adds a "home node" per process (written by the userspace locator from where the
@@ -12,6 +12,11 @@
  *     SCX_OPS_ENQ_LAST that also happens to a lone busy thread (slice expiry, <= slice_ns).
  *   - tasks without a home (small, or memory spread over nodes) behave exactly as in M1:
  *     queued on free[node], stealable nearest-first.
+ *
+ * M3 adds thread_home: tid -> node, written by the userspace spill policy for "flex" processes
+ * whose threads are spread over the physical cores of nearby nodes. A thread listed there is
+ * treated exactly like a thread homed on that node (strict placement, same code path); all
+ * other threads of the process keep the process home. With an empty thread_home this is M2.
  *
  * Self-contained like numa_migr: needs only vmlinux.h and libbpf headers.
  */
@@ -101,6 +106,14 @@ struct {
 	__type(value, struct home_info);
 } proc_home SEC(".maps");
 
+/* tid -> node for threads of flex processes placed away from the process home (M3) */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 65536);
+	__type(key, u32);
+	__type(value, u32);
+} thread_home SEC(".maps");
+
 struct task_ctx {
 	s32  last_cpu;
 	u32  last_node;
@@ -135,14 +148,21 @@ static __always_inline bool tracked(struct task_struct *p)
 	return track_all && p->nr_cpus_allowed > 1;
 }
 
-/* Home node of @p's process, or -1 if it has none (or homing is off). */
+/*
+ * Effective home node of @p: its per-thread node if the spill policy assigned one, else the home
+ * of its process; -1 if it has none (or homing is off).
+ */
 static __always_inline s32 home_of(const struct task_struct *p)
 {
 	struct home_info *h;
-	u32 tgid;
+	u32 tgid, tid, *tn;
 
 	if (!use_home)
 		return -1;
+	tid = p->pid;
+	tn = bpf_map_lookup_elem(&thread_home, &tid);
+	if (tn && *tn < MAX_NODES && node_ncpus[*tn])
+		return *tn;
 	tgid = p->tgid;
 	h = bpf_map_lookup_elem(&proc_home, &tgid);
 	if (!h || h->node >= MAX_NODES || !node_ncpus[h->node])

@@ -4,7 +4,7 @@ A Linux `sched_ext` (eBPF) NUMA-aware CPU scheduler project.
 
 ## Project status
 
-**Phase 1 (benchmarking and baseline groundwork) is done; Phase 2 (the NUMA-aware scheduler `scx_numa`) is in progress, currently at milestone M2.**
+**Phase 1 (benchmarking and baseline groundwork) is done; Phase 2 (the NUMA-aware scheduler `scx_numa`) is in progress: M2 is being measured, M3 is implemented and awaiting calibration.**
 
 1. **`numa_migr`** (`schedulers/migr/`): a deliberately NUMA-oblivious `sched_ext` scheduler that forces a target process (`tgid`) to hop round-robin across NUMA nodes every *N* ms. It is a stressor that simulates worst-case cross-node migration cost and records CPU/node migration telemetry. It is **not** a candidate scheduler.
 2. **`scx_numa`** (`schedulers/numa/`): the NUMA-aware scheduler under development. It needs no hints and no changes to the programs it schedules; each milestone builds on the previous one and ends with a measurable gate.
@@ -19,8 +19,8 @@ Final goal: beat the stock Linux scheduler on NUMA-sensitive workloads without r
 |---|---|---|---|
 | **M0** Topology | sysfs topology: nodes, SMT siblings, distance matrix, nearest-first spill tiers | `make test` passes on 2- and 4-node fixtures | done |
 | **M1** Skeleton | per-node vtime queues, nearest-first stealing, stats line, no NUMA policy | within 5% of `scx_simple` on `schbench`, `sched_msg`, `sched_pipe` | done, passed with caveats (gate quality: see `schedulers/numa/README.md`) |
-| **M2** Follow memory | memory locator (home node per process) and strict placement on the home node, physical core first | `on_mem_pct` >= 95 and within 3% of `local` at 8 and 16 threads; no regression vs `scx_simple` | implemented, awaiting measurement |
-| **M3** Strict/flex | per-process spill quota, tiered stealing, static classifier (recovers workloads that profit from spreading, e.g. `gapbs_pr`) | every cell >= best(`local`, `cfs`) - 3% | planned |
+| **M2** Follow memory | memory locator (home node per process) and strict placement on the home node, physical core first | `on_mem_pct` >= 95 and within 3% of `local` at 8 and 16 threads; no regression vs `scx_simple` | implemented, being measured |
+| **M3** Strict/flex | flex processes spread over the physical cores of the nearest nodes (per-thread node assignment), classes from rules or from LLC misses per kilo-instruction (PMU) | every cell >= best(`local`, `cfs`) - 3% at 16 and 32 threads, strict workloads not slower than M2 | implemented; classifier thresholds need calibration (`profile` stage) |
 | **M4** Multi-process | node load balancing, memory capacity, interleaved and split memory, co-run matrix | co-run matrix | planned |
 | **M5** Feedback | PMU classification and feedback on the spill quota; no hints at all | no class flapping; < 1% overhead | planned |
 | **M6** Hardening | optional page migration, cpuset/cgroup/hotplug, soak test | soak test | planned |
@@ -106,8 +106,12 @@ disconnect does not kill them. Follow and control them with:
 ```bash
 sudo tools/run_matrix.sh m1        # returns immediately, prints the log path
 tools/run_matrix.sh status         # running/finished, log tail, current sched_ext scheduler
-tools/run_matrix.sh stop
+tools/run_matrix.sh stop           # stops every benchmark job
+tools/run_matrix.sh report         # everything measured so far: verdicts, baselines, gates, profile
+tools/run_matrix.sh m2 baseline    # several stages in one job, one after another
 ```
+
+Starting a job stops every other benchmark job first (two runs at once would ruin both).
 
 For an ad-hoc command: `tools/detach.sh results/adhoc.log sudo ./bench.py --bench gapbs_pr --outdir results/x`.
 

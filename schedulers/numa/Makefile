@@ -62,8 +62,8 @@ $(BPF_LINKED): $(BPF_OBJ)
 $(SKEL_H): $(BPF_LINKED)
 	$(BPFTOOL) gen skeleton $< name scx_numa > $@
 
-$(TARGET): scx_numa.c topo.c topo.h locator.c locator.h scx_numa.h $(SKEL_H)
-	$(CC) $(USER_CFLAGS) scx_numa.c topo.c locator.c -o $@ $(USER_LDLIBS)
+$(TARGET): scx_numa.c topo.c topo.h locator.c locator.h policy.c policy.h pmu.c pmu.h scx_numa.h $(SKEL_H)
+	$(CC) $(USER_CFLAGS) scx_numa.c topo.c locator.c policy.c pmu.c -o $@ $(USER_LDLIBS)
 
 topo: topo_tool
 
@@ -73,10 +73,14 @@ topo_tool: topo.c topo_tool.c topo.h scx_numa.h
 $(BUILD_DIR)/test_locator: locator.c locator.h scx_numa.h selftest/test_locator.c | $(BUILD_DIR)
 	$(CC) -g -O2 -Wall -I. locator.c selftest/test_locator.c -o $@
 
+$(BUILD_DIR)/test_policy: policy.c policy.h locator.h topo.h scx_numa.h selftest/test_policy.c | $(BUILD_DIR)
+	$(CC) -g -O2 -Wall -I. policy.c selftest/test_policy.c -o $@
+
 # No root, no BPF toolchain, no NUMA hardware needed.
-test: topo_tool $(BUILD_DIR)/test_locator
+test: topo_tool $(BUILD_DIR)/test_locator $(BUILD_DIR)/test_policy
 	selftest/test_topo.sh
 	$(BUILD_DIR)/test_locator
+	$(BUILD_DIR)/test_policy
 
 # Keep a named copy of the binary that is currently built, so later milestones can be compared
 # against it. Does NOT rebuild: take the snapshot before changing the sources.

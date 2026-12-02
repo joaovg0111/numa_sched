@@ -64,6 +64,11 @@ struct locator {
 	int (*set)(void *ctx, uint32_t tgid, const struct home_info *h);
 	int (*clear)(void *ctx, uint32_t tgid);
 	void *ctx;
+	/* optional hooks (policy layer): tick runs for every tracked process on every scan, with
+	 * st->home == -1 if it has no home; gone runs when a process disappears or shrinks */
+	void (*tick)(void *hook_ctx, int pid, const struct loc_state *st);
+	void (*gone)(void *hook_ctx, int pid);
+	void *hook_ctx;
 	struct loc_ent *ents;
 	int nents, cap;
 	unsigned long scans, sampled, sets, clears;

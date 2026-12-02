@@ -116,8 +116,25 @@ static void write_statm(const char *root, int pid, unsigned long rss_pages)
 	fclose(fp);
 }
 
+struct hooks { int ticks, gones, gone_pid; };
+static void hook_tick(void *c, int pid, const struct loc_state *st)
+{
+	struct hooks *h = c;
+
+	(void)pid; (void)st;
+	h->ticks++;
+}
+static void hook_gone(void *c, int pid)
+{
+	struct hooks *h = c;
+
+	h->gones++;
+	h->gone_pid = pid;
+}
+
 static void test_scan(void)
 {
+	struct hooks hooks = { 0, 0, 0 };
 	char root[] = "/tmp/loc_test_XXXXXX";
 	struct locator L;
 	struct rec r;
@@ -136,8 +153,12 @@ static void test_scan(void)
 	L.set = rec_set;
 	L.clear = rec_clear;
 	L.ctx = &r;
+	L.hook_ctx = &hooks;
+	L.tick = hook_tick;
+	L.gone = hook_gone;
 
 	loc_scan(&L);
+	CHECK(hooks.ticks == 2, "tick runs for each tracked process, got %d", hooks.ticks);
 	CHECK(r.sets == 2, "two homes published, got %d", r.sets);
 	for (int i = 0; i < r.sets; i++) {
 		CHECK(r.pid[i] == 111 || r.pid[i] == 333, "only big processes (pid %d)", r.pid[i]);
@@ -150,6 +171,7 @@ static void test_scan(void)
 	if (system(cmd)) { failures++; printf("FAIL rm\n"); }
 	loc_scan(&L);
 	CHECK(r.clears == 1 && r.cpid[0] == 333, "exited process is un-published");
+	CHECK(hooks.gones == 1 && hooks.gone_pid == 333, "gone hook fired for the exited process");
 
 	loc_destroy(&L);
 	CHECK(r.clears == 2 && r.cpid[1] == 111, "destroy un-publishes the rest");

@@ -266,6 +266,8 @@ void loc_scan(struct locator *L)
 		default:
 			break;
 		}
+		if (L->tick)
+			L->tick(L->hook_ctx, pid, &e->st);
 	}
 	closedir(d);
 
@@ -279,6 +281,8 @@ void loc_scan(struct locator *L)
 			L->clear(L->ctx, (uint32_t)L->ents[i].pid);
 			L->clears++;
 		}
+		if (L->gone)
+			L->gone(L->hook_ctx, L->ents[i].pid);
 		L->ents[i] = L->ents[--L->nents];
 	}
 	L->scans++;

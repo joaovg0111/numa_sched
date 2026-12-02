@@ -10,7 +10,7 @@ schedules. Each milestone builds on the previous one and ends with a measurable 
 | M0 | Topology discovery (nodes, SMT siblings, distances, spill tiers) | `make test` passes on the 4-node ring fixture | done |
 | M1 | Per-node vtime queues, nearest-first stealing, stats line, no policy | within 5% of `scx_simple` on `schbench`, `sched_msg`, `sched_pipe` | done, passed with caveats (below) |
 | M2 | Follow memory: home node per process, strict placement, physical core first | `on_mem_pct` >= 95 and within 3% of `local` at 8 and 16 threads; sched stage within 5% of `scx_simple` | implemented, awaiting measurement |
-| M3 | Strict/flex classes, per-process spill quota, tiered stealing | every cell >= max(local, cfs) - 3% | planned |
+| M3 | Flex processes spread over nearby nodes' physical cores; classes from rules or PMU (LLC misses per kilo-instruction) | every cell >= max(local, cfs) - 3% at 16 and 32 threads; strict workloads not slower than M2 | implemented, awaiting calibration and measurement |
 | M4 | Multi-process balancing, interleaved/split memory | co-run matrix | planned |
 | M5 | PMU classification and feedback on the spill quota | no hints; no class flapping; < 1% overhead | planned |
 | M6 | Page migration (optional), cpuset/cgroup/hotplug, soak test | soak test | planned |
@@ -56,9 +56,9 @@ Per process, the *home node* is the node that holds most of its pages.
   node is treated as homeless; `dispatch` serves `strict`/`free` alternately (every 4th pass
   looks at `free` first) so neither can starve; `-N` switches homing off (M1 behavior).
 
-Known and accepted in M2: workloads that profit from spreading (`gapbs_pr` at 16 threads, where
+Known and accepted in M2 (fixed by M3): workloads that profit from spreading (`gapbs_pr` at 16 threads, where
 CFS is 1.4x faster than `local`) get strict placement and will land near `local`, i.e. slower than
-M1 there. M3 (flex classes and spill quota) addresses that.
+M1 there. M3 (below) addresses that.
 
 ### M2 gates (`tools/run_matrix.sh m2`)
 
@@ -70,12 +70,46 @@ M1 there. M3 (flex classes and spill quota) addresses that.
 - **G4 stability:** at most one noisy (`*`) cell among the G2 cells: the placement lottery is gone.
 - No `scheduler exited` line in the logs (watchdog or verifier problems).
 
+## M3: spill
+
+A process is *strict* (all threads on the home node, as in M2) or *flex* (threads spread over the
+physical cores of the home node and its nearest neighbours). On this machine only `gapbs_pr` profits
+from spreading (CFS is 1.4x faster than `local` at 16 threads); `stream_omp`, `bfs`, `sssp` and `xsbench`
+are fastest with every thread on the memory node even at 64 threads.
+
+- **Split** (`policy.c`): a flex process with N threads puts the first 8 on the physical cores of the home node,
+  then one per physical core of the nearest nodes (distance tier <= `-X`, default 1: the two adjacent nodes of
+  the ring, never the opposite one), then SMT siblings in the same order, and any excess proportionally to the
+  CPUs. For 16 threads: 8 home + 8 on one neighbour; for 32: 16 home (cores + SMT) + 8 + 8.
+- **Placement** (BPF): the userspace policy publishes `tid -> node`; the BPF map `thread_home` is consulted before
+  the process home, and a listed thread is placed exactly like a thread homed on that node (strict, same code path).
+  With an empty map this is M2.
+- **Classes:** `-C comm=flex|strict` forces a class (for experiments and machinery checks; e.g. `-C pr=flex`).
+  `-A` classifies from LLC misses per kilo-instruction (MPKI), measured per thread with `perf_event_open`:
+  flex below `<flex_below>`, strict above `<strict_above>` (`-m`, default 1,3), 3 consecutive windows to change.
+  The rationale is that spreading pays when the workload is not memory-bound, and the thresholds are not
+  guessed: stage `profile` measures every bench and `tools/report.py` suggests the band.
+- **Safe defaults:** without `-A` or rules every process stays strict (= M2); no PMU means every process stays strict;
+  `-P file` writes the per-process MPKI profile.
+
+### M3 gates (`tools/run_matrix.sh m3`)
+
+- **G1:** every cell (`stream_omp`, `gapbs_bfs`, `gapbs_sssp`, `xsbench`, `gapbs_pr` at 16 and 32 threads) >= best(`local`, `cfs`) - 3%.
+- **G2:** the strict workloads are not slower than M2 (`vs custom_prev` >= 0.97).
+- **G3:** `gapbs_pr` at 16 and 32 threads recovers (>= 1.3x `custom_prev`).
+- **G4:** `m3_sched` within 5% of `scx_simple`.
+- Final sign-off needs `-A` (no hints). `-C` rules only prove the machinery.
+
+Open question for M3: MPKI is a hypothesis, not a result. If the profile shows `pr` is not separable from
+`bfs/sssp/xsbench` by MPKI alone, M5 adds more signals (remote-DRAM events, IPC) before the classifier is trusted.
+
 ## Layout
 
     scx_numa.bpf.c   scheduler (BPF)          scx_numa.h   types shared by BPF and userspace
     scx_numa.c       loader and stats         topo.c/.h    sysfs topology (testable without BPF)
     locator.c/.h     memory locator           topo_tool.c  prints the topology
-    selftest/        fake-sysfs fixtures, locator tests
+    policy.c/.h      spill policy             pmu.c/.h     per-process MPKI (perf counters)
+    selftest/        fake-sysfs fixtures, locator and policy tests
 
 ## Everyday commands
 
@@ -85,7 +119,9 @@ M1 there. M3 (flex classes and spill quota) addresses that.
     make test                                   # unit/functional tests, no root needed
     sudo ./schedulers/numa/scx_numa -a -v -i 1  # run with live stats (-N: M1 behavior)
     cp schedulers/numa/scx_numa schedulers/numa/bin/scx_numa-m1   # or: make snapshot TAG=m1
-    QUICK=1 PREV_BIN=schedulers/numa/bin/scx_numa-m1 AA=1 sudo -E tools/run_matrix.sh m2
+    sudo env QUICK=1 PREV_BIN=schedulers/numa/bin/scx_numa-m1 AA=1 tools/run_matrix.sh m2
+    sudo tools/run_matrix.sh profile            # MPKI per bench -> suggested -m for -A
+    tools/run_matrix.sh report                  # everything measured so far
 
 ## Working rules
 

@@ -1,4 +1,4 @@
-/* scx_numa loader (M2). Run as root. */
+/* scx_numa loader (M3). Run as root. */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,6 +13,8 @@
 #include "scx_numa.h"	/* also provides the u8..s64 typedefs the skeleton needs */
 #include "topo.h"
 #include "locator.h"
+#include "policy.h"
+#include "pmu.h"
 #include "scx_numa.bpf.skel.h"
 
 static volatile sig_atomic_t exit_req;
@@ -85,11 +87,27 @@ static int home_clear(void *ctx, uint32_t tgid)
 	return bpf_map_delete_elem(*(int *)ctx, &tgid);
 }
 
+static int thread_set(void *ctx, uint32_t tid, uint32_t node)
+{
+	return bpf_map_update_elem(*(int *)ctx, &tid, &node, BPF_ANY);
+}
+
+static int thread_del(void *ctx, uint32_t tid)
+{
+	return bpf_map_delete_elem(*(int *)ctx, &tid);
+}
+
+static double mpki_probe(void *ctx, int pid) { (void)ctx; return pmu_sample(pid); }
+static void mpki_forget(void *ctx, int pid) { (void)ctx; pmu_forget(pid); }
+static void tick_hook(void *ctx, int pid, const struct loc_state *st) { pol_tick(ctx, pid, st); }
+static void gone_hook(void *ctx, int pid) { pol_gone(ctx, pid); }
+
 static void usage(const char *p)
 {
 	fprintf(stderr,
 		"usage: %s [-p <tgid>] [-a] [-s <slice_ms>] [-i <secs>] [-v] [-T]\n"
 		"          [-N] [-D <ms>] [-R <MiB>] [-c <pct>]\n"
+		"          [-C comm=strict|flex]... [-A] [-m <flex_below>,<strict_above>] [-X <tier>] [-P <file>]\n"
 		"  -p tgid   collect stats only for this process (scheduling stays global)\n"
 		"  -a        collect stats for all non-pinned tasks (small overhead)\n"
 		"  -s ms     time slice in ms (default 5)\n"
@@ -100,6 +118,12 @@ static void usage(const char *p)
 		"  -D ms     memory locator scan interval (default 100)\n"
 		"  -R MiB    only locate processes with at least this much resident memory (default 32)\n"
 		"  -c pct    pages needed on one node to give a process a home (default 60)\n"
+		"  -C r      override the class of processes named comm: strict (stay on the home node)\n"
+		"            or flex (spread over physical cores of nearby nodes); repeatable\n"
+		"  -A        classify automatically from LLC misses per kilo-instruction (needs the PMU):\n"
+		"            flex below <flex_below>, strict above <strict_above> (-m, default 1,3)\n"
+		"  -X tier   farthest distance tier threads may spill to (default 1 = nearest nodes)\n"
+		"  -P file   write a per-process profile CSV (time,pid,comm,threads,home,mpki,class)\n"
 		"Without -p/-a no stats are collected and no 'runs=' line is printed.\n",
 		p);
 }
@@ -110,11 +134,15 @@ int main(int argc, char **argv)
 	static struct locator loc;
 	struct scx_numa *skel;
 	struct bpf_link *link;
-	unsigned long pid = 0, interval = 0, scan_ms = 100, rss_mb = 32, conf = 60;
-	double slice_ms = 5;
+	static struct policy pol;
+	unsigned long pid = 0, interval = 0, scan_ms = 100, rss_mb = 32, conf = 60, max_tier = 1;
+	double slice_ms = 5, flex_below = 1.0, strict_above = 3.0;
+	const char *profile_path = NULL;
+	const char *rules[64];
+	int nrules = 0, auto_cls = 0;
 	int opt, err, all = 0, verbose = 0, topo_only = 0, use_home = 1;
 
-	while ((opt = getopt(argc, argv, "p:as:i:vTNhD:R:c:")) != -1) {
+	while ((opt = getopt(argc, argv, "p:as:i:vTNhD:R:c:C:Am:X:P:")) != -1) {
 		switch (opt) {
 		case 'p': pid = strtoul(optarg, NULL, 0); break;
 		case 'a': all = 1; break;
@@ -126,12 +154,37 @@ int main(int argc, char **argv)
 		case 'D': scan_ms = strtoul(optarg, NULL, 0); break;
 		case 'R': rss_mb = strtoul(optarg, NULL, 0); break;
 		case 'c': conf = strtoul(optarg, NULL, 0); break;
+		case 'C':
+			if (nrules >= 64) { fprintf(stderr, "too many -C rules\n"); return 1; }
+			rules[nrules++] = optarg;
+			break;
+		case 'A': auto_cls = 1; break;
+		case 'm':
+			if (sscanf(optarg, "%lf,%lf", &flex_below, &strict_above) != 2 ||
+			    flex_below <= 0 || strict_above < flex_below) {
+				fprintf(stderr, "bad -m (want <flex_below>,<strict_above>, flex_below <= strict_above)\n");
+				return 1;
+			}
+			break;
+		case 'X': max_tier = strtoul(optarg, NULL, 0); break;
+		case 'P': profile_path = optarg; break;
 		default: usage(argv[0]); return opt == 'h' ? 0 : 1;
 		}
 	}
 	if (slice_ms <= 0 || scan_ms == 0 || conf < 1 || conf > 100) {
 		fprintf(stderr, "bad option value\n");
 		return 1;
+	}
+
+	{
+		struct pol_rules check = { .n = 0 };	/* reject bad -C rules before touching the kernel */
+
+		for (int i = 0; i < nrules; i++) {
+			if (pol_rules_add(&check, rules[i])) {
+				fprintf(stderr, "bad -C rule '%s' (want comm=strict or comm=flex)\n", rules[i]);
+				return 1;
+			}
+		}
 	}
 
 	if (topo_load(&t))
@@ -192,6 +245,7 @@ int main(int argc, char **argv)
 	int ncpu = libbpf_num_possible_cpus();
 	int collect = pid || all;
 	int home_fd = bpf_map__fd(skel->maps.proc_home);
+	int thread_fd = bpf_map__fd(skel->maps.thread_home);
 
 	loc_init(&loc);
 	loc.min_rss_mb = rss_mb;
@@ -200,8 +254,43 @@ int main(int argc, char **argv)
 	loc.set = home_set;
 	loc.clear = home_clear;
 
-	printf("scx_numa: nodes=%d cpus=%d smt=%d slice=%.2fms homing=%s stats=%s\n", t.nr_nodes,
-	       t.nr_cpus, t.smt_ways, slice_ms, use_home ? "on" : "off",
+	pol_init(&pol, &t);
+	pol.max_tier = (int)max_tier;
+	pol.use_auto = auto_cls;
+	pol.flex_below = flex_below;
+	pol.strict_above = strict_above;
+	for (int i = 0; i < nrules; i++) {
+		if (pol_rules_add(&pol.rules, rules[i])) {
+			fprintf(stderr, "bad -C rule '%s' (want comm=strict or comm=flex)\n", rules[i]);
+			return 1;
+		}
+	}
+	pol.thread_set = thread_set;
+	pol.thread_del = thread_del;
+	pol.sink_ctx = &thread_fd;
+	if (auto_cls || profile_path) {
+		if (pmu_init() == 0) {
+			pol.mpki = mpki_probe;
+			pol.forget = mpki_forget;
+		} else if (auto_cls) {
+			fprintf(stderr, "warning: -A without a PMU: every process stays strict unless a -C rule says flex\n");
+		}
+	}
+	if (profile_path) {
+		/* append: bench.py starts a fresh scheduler for every benchmark and case */
+		pol.profile = fopen(profile_path, "a");
+		if (!pol.profile) { perror(profile_path); return 1; }
+		fseek(pol.profile, 0, SEEK_END);
+		if (ftell(pol.profile) == 0)
+			fprintf(pol.profile, "time_s,pid,comm,threads,home,mpki,class\n");
+	}
+	loc.hook_ctx = &pol;
+	loc.tick = tick_hook;
+	loc.gone = gone_hook;
+
+	printf("scx_numa: nodes=%d cpus=%d smt=%d slice=%.2fms homing=%s spill=%s tier<=%d stats=%s\n",
+	       t.nr_nodes, t.nr_cpus, t.smt_ways, slice_ms, use_home ? "on" : "off",
+	       auto_cls ? "auto" : nrules ? "rules" : "off", pol.max_tier,
 	       pid ? "tgid" : all ? "all" : "off");
 	fflush(stdout);
 
@@ -231,10 +320,16 @@ int main(int argc, char **argv)
 		if (!read_stats(skel, ncpu, &s))
 			print_stats("FINAL ", &s, &t, verbose);
 	}
-	if (verbose && use_home)
+	if (verbose && use_home) {
 		printf("locator: scans=%lu sampled=%lu sets=%lu clears=%lu\n", loc.scans,
 		       loc.sampled, loc.sets, loc.clears);
+		printf("policy: thread_sets=%lu thread_dels=%lu\n", pol.sets, pol.dels);
+	}
 	loc_destroy(&loc);
+	pol_destroy(&pol);
+	pmu_shutdown();
+	if (pol.profile)
+		fclose(pol.profile);
 	bpf_link__destroy(link);
 	if (skel->bss->exited)
 		fprintf(stderr, "scheduler exited: kind=%lld code=%lld reason=%s msg=%s\n",
