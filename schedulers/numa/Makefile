@@ -62,28 +62,45 @@ $(BPF_LINKED): $(BPF_OBJ)
 $(SKEL_H): $(BPF_LINKED)
 	$(BPFTOOL) gen skeleton $< name scx_numa > $@
 
-$(TARGET): scx_numa.c topo.c topo.h scx_numa.h $(SKEL_H)
-	$(CC) $(USER_CFLAGS) scx_numa.c topo.c -o $@ $(USER_LDLIBS)
+$(TARGET): scx_numa.c topo.c topo.h locator.c locator.h scx_numa.h $(SKEL_H)
+	$(CC) $(USER_CFLAGS) scx_numa.c topo.c locator.c -o $@ $(USER_LDLIBS)
 
 topo: topo_tool
 
 topo_tool: topo.c topo_tool.c topo.h scx_numa.h
 	$(CC) -g -O2 -Wall topo.c topo_tool.c -o $@
 
-test: topo_tool
-	selftest/test_topo.sh
+$(BUILD_DIR)/test_locator: locator.c locator.h scx_numa.h selftest/test_locator.c | $(BUILD_DIR)
+	$(CC) -g -O2 -Wall -I. locator.c selftest/test_locator.c -o $@
 
-# Keep a named copy of the current binary so later milestones can be compared against it:
+# No root, no BPF toolchain, no NUMA hardware needed.
+test: topo_tool $(BUILD_DIR)/test_locator
+	selftest/test_topo.sh
+	$(BUILD_DIR)/test_locator
+
+# Keep a named copy of the binary that is currently built, so later milestones can be compared
+# against it. Does NOT rebuild: take the snapshot before changing the sources.
 #   make snapshot TAG=m1   ->   bin/scx_numa-m1   (use with PREV_BIN in tools/run_matrix.sh)
-snapshot: $(TARGET)
+snapshot:
 	@test -n "$(TAG)" || { echo "usage: make snapshot TAG=m1"; exit 1; }
+	@test -x $(TARGET) || { echo "error: $(TARGET) is not built"; exit 1; }
 	@mkdir -p bin && cp $(TARGET) bin/scx_numa-$(TAG) && echo "saved bin/scx_numa-$(TAG)"
 
-check-kfuncs:
+# Verifies that the kernel provides what scx_numa.bpf.c declares: kfuncs by name, and the
+# sched_ext constants hardcoded as SN_* by value (when the kernel BTF contains them).
+check-kfuncs: $(VMLINUX_H)
 	@for f in scx_bpf_select_cpu_dfl scx_bpf_dsq_insert scx_bpf_dsq_insert_vtime \
-	          scx_bpf_dsq_move_to_local scx_bpf_create_dsq scx_bpf_task_cpu; do \
+	          scx_bpf_dsq_move_to_local scx_bpf_create_dsq scx_bpf_task_cpu \
+	          scx_bpf_get_idle_cpumask scx_bpf_get_idle_smtmask scx_bpf_put_idle_cpumask \
+	          scx_bpf_test_and_clear_cpu_idle bpf_cpumask_test_cpu; do \
 	  if $(BPFTOOL) btf dump file /sys/kernel/btf/vmlinux | grep -q "FUNC '"$$f"'"; \
 	  then echo "ok       $$f"; else echo "MISSING  $$f"; fi; done
+	@chk() { \
+	  if grep -qE "$$2" $(VMLINUX_H); then echo "ok       $$1"; \
+	  elif grep -q "$$1 =" $(VMLINUX_H); then echo "MISMATCH $$1 differs from SN_* in scx_numa.bpf.c"; \
+	  else echo "unknown  $$1 (not in BTF, cannot verify)"; fi; }; \
+	chk SCX_ENQ_LAST     'SCX_ENQ_LAST = 2199023255552(ULL)?[ ,]'; \
+	chk SCX_OPS_ENQ_LAST 'SCX_OPS_ENQ_LAST = 2(ULL)?[ ,]'
 
 run: $(TARGET)
 	sudo ./$(TARGET) -a -v -i 1

@@ -4,11 +4,26 @@ A Linux `sched_ext` (eBPF) NUMA-aware CPU scheduler project.
 
 ## Project status
 
-The project is in **Phase 1 (benchmarking and baseline groundwork)**. Before the NUMA-aware scheduler itself is implemented, this repository provides:
+**Phase 1 (benchmarking and baseline groundwork) is done; Phase 2 (the NUMA-aware scheduler `scx_numa`) is in progress, currently at milestone M2.**
 
 1. **`numa_migr`** (`schedulers/migr/`): a deliberately NUMA-oblivious `sched_ext` scheduler that forces a target process (`tgid`) to hop round-robin across NUMA nodes every *N* ms. It is a stressor that simulates worst-case cross-node migration cost and records CPU/node migration telemetry. It is **not** a candidate scheduler.
-2. **Benchmark suite** (`benchmark/`): microbenchmarks and standard multi-threaded workloads covering memory latency, memory bandwidth, irregular graph traversal, random DRAM lookups and analytical SQL.
-3. **Evaluation harness** (`bench.py`): runs any workload under hardware bounds (`local`, `remote`), the stock Linux scheduler (`cfs`), controlled migration (`migr`) and pluggable custom schedulers (`custom`), and writes everything to one results folder.
+2. **`scx_numa`** (`schedulers/numa/`): the NUMA-aware scheduler under development. It needs no hints and no changes to the programs it schedules; each milestone builds on the previous one and ends with a measurable gate.
+3. **Benchmark suite** (`benchmark/`): microbenchmarks and standard multi-threaded workloads covering memory latency, memory bandwidth, irregular graph traversal, random DRAM lookups and analytical SQL.
+4. **Evaluation harness** (`bench.py`, `tools/`): runs any workload under hardware bounds (`local`, `remote`, `remote_far`), the stock Linux scheduler (`cfs`), controlled migration (`migr`) and pluggable custom schedulers (`custom`), writes everything to one results folder, and compares cases with noise-aware pass/fail gates.
+
+### Milestones of `scx_numa`
+
+Final goal: beat the stock Linux scheduler on NUMA-sensitive workloads without regressing general workloads. Every milestone is measured against the previous one (`PREV_BIN` in `tools/run_matrix.sh`) and against `local`, `cfs` and `scx_simple` where relevant.
+
+| Milestone | What it adds | Gate | State |
+|---|---|---|---|
+| **M0** Topology | sysfs topology: nodes, SMT siblings, distance matrix, nearest-first spill tiers | `make test` passes on 2- and 4-node fixtures | done |
+| **M1** Skeleton | per-node vtime queues, nearest-first stealing, stats line, no NUMA policy | within 5% of `scx_simple` on `schbench`, `sched_msg`, `sched_pipe` | done, passed with caveats (gate quality: see `schedulers/numa/README.md`) |
+| **M2** Follow memory | memory locator (home node per process) and strict placement on the home node, physical core first | `on_mem_pct` >= 95 and within 3% of `local` at 8 and 16 threads; no regression vs `scx_simple` | implemented, awaiting measurement |
+| **M3** Strict/flex | per-process spill quota, tiered stealing, static classifier (recovers workloads that profit from spreading, e.g. `gapbs_pr`) | every cell >= best(`local`, `cfs`) - 3% | planned |
+| **M4** Multi-process | node load balancing, memory capacity, interleaved and split memory, co-run matrix | co-run matrix | planned |
+| **M5** Feedback | PMU classification and feedback on the spill quota; no hints at all | no class flapping; < 1% overhead | planned |
+| **M6** Hardening | optional page migration, cpuset/cgroup/hotplug, soak test | soak test | planned |
 
 ### Roadmap
 
@@ -16,8 +31,9 @@ The project is in **Phase 1 (benchmarking and baseline groundwork)**. Before the
 - [x] Microbenchmarks (`membench` latency/bandwidth, McCalpin `stream` / `stream_omp`)
 - [x] Standard workloads (GAPBS, XSBench, DuckDB TPC-H)
 - [x] `bench.py` harness: selectable cases, per-run results folder (CSV, log, summary), `--sched` hook
-- [ ] Baseline NUMA sensitivity characterization on multi-socket hardware
-- [ ] NUMA-aware `sched_ext` scheduler (per-node DSQs, locality-preserving placement, load balancing): in progress in `schedulers/numa/` (milestones and gates in its README)
+- [x] Scheduler-regression benches (`sched_msg`, `sched_pipe`, `schbench`) and the gate tooling (`tools/compare.py`)
+- [ ] Baseline NUMA sensitivity characterization on the 4-node machine (`local`/`cfs` measured; `remote` tiers pending)
+- [ ] NUMA-aware `sched_ext` scheduler: M0, M1 done, M2 in measurement (see the table above)
 - [ ] Phase 2 workloads (multi-process / client-server, e.g. Memcached + `memtier_benchmark`)
 
 ---

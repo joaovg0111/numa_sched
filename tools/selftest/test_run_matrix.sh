@@ -37,6 +37,16 @@ out=$(rm_ PREV_BIN="$tmp/prev_bin" -- m2)
 expect m2-prev "$out" "prev=$tmp/prev_bin" "--vs custom_prev" "m2_sched" "m2_t16"
 out=$(rm_ -- m3-throughput)
 expect m3-gate "$out" "--gate local,cfs --tol 0.03"
+out=$(rm_ PREV_BIN="$tmp/prev_bin" -- m2-throughput)
+expect m2-gates "$out" "--gate local --tol 0.03" "--min-onmem 95"
+out=$(rm_ QUICK=1 PREV_BIN="$tmp/prev_bin" -- m2-throughput)
+expect quick-throughput "$out" "--threads 8" "-c local,custom" "--bench stream_omp,gapbs_bfs,gapbs_sssp,xsbench,gapbs_pr" \
+	"numa=./schedulers/numa/scx_numa -a" "prev=$tmp/prev_bin" "--gate local --tol 0.03"
+grep -qF -- "simple=" <<<"$(grep BENCH <<<"$out")" && { echo "FAIL quick-throughput: scx_simple should be skipped"; fail=1; }
+out=$(rm_ QUICK=1 AA=1 -- m2-sched)
+expect quick-sched "$out" "-c custom" "--sched simple_aa=scx_simple" "--repeat 5" "noise floor" "--subject custom_simple --vs custom_simple_aa"
+grep -qF -- "two-sided" <<<"$out" && { echo "FAIL m2-sched: --two-sided is for M1 only"; fail=1; }
+out=$(rm_ -- m1-sched); expect m1-two-sided "$out" "--two-sided"
 out=$(rm_ STATS=0 -- baseline)
 expect baseline "$out" "-c local,remote,remote_far,cfs" "baseline_t8"
 out=$(env PATH="$tmp/bin:$PATH" RUN_MATRIX_FOREGROUND=1 THREADS=8 "$tmp/tools/run_matrix.sh" baseline-st 2>&1)
