@@ -66,7 +66,6 @@ STATS=${STATS:-1}
 AA=${AA:-0}
 EXTRA=${EXTRA:-}
 GOVERNOR=${GOVERNOR:-performance}
-NUMA_BENCHES=${NUMA_BENCHES:-stream_omp,gapbs_pr,gapbs_bfs,gapbs_cc,gapbs_sssp,xsbench,duckdb_tpch}
 ST_BENCHES=chase,stream,stream_st
 STAGE=${1:-}
 GATE_RC=0
@@ -235,6 +234,16 @@ case $STAGE in
 	baseline|baseline-st|all) ;;
 	*) is_milestone || { usage; exit 1; } ;;
 esac
+
+# Default bench list; the prebuilt DuckDB CLI needs AVX2 and dies on older Xeons (Sandy/Ivy Bridge).
+if [[ -z ${NUMA_BENCHES:-} ]]; then
+	NUMA_BENCHES=stream_omp,gapbs_pr,gapbs_bfs,gapbs_cc,gapbs_sssp,xsbench
+	if ./benchmark/ext/duckdb/duckdb -c "select 1" >/dev/null 2>&1; then
+		NUMA_BENCHES+=,duckdb_tpch
+	else
+		echo "[warn] DuckDB cannot run here (needs AVX2): duckdb_tpch left out of the default bench list" >&2
+	fi
+fi
 
 # Fail fast (before detaching) when the stage cannot work.
 if is_milestone; then need_root; need_scheds; fi

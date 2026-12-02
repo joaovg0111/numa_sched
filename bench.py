@@ -509,6 +509,11 @@ def build_bench(args, bench, tmp_files):
         return dict(label=bench, cmd=[f"./benchmark/ext/gapbs/{exe}", "-g", "22", "-n", n],
                     parser=parse_gapbs, wait_ready=False, lower=True)
     if bench == "duckdb_tpch":
+        duckdb = "./benchmark/ext/duckdb/duckdb"
+        probe = subprocess.run([duckdb, "-c", "select 1"], capture_output=True) if os.path.exists(duckdb) else None
+        if probe is None or probe.returncode != 0:
+            raise RuntimeError("DuckDB CLI missing or cannot run on this CPU (the prebuilt binary needs AVX2; "
+                               "illegal instruction on pre-Haswell Xeons): duckdb_tpch skipped")
         sql_file = "./benchmark/tpch.sql"
         if args.threads is not None:
             with open(sql_file) as f:

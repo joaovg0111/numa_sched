@@ -66,6 +66,18 @@ class RemoteNodes(unittest.TestCase):
         self.assertEqual(near, 1)
 
 
+class DuckDb(unittest.TestCase):
+    def test_missing_or_unrunnable_duckdb_is_a_clean_error(self):
+        os.chdir(ROOT)
+        exe = os.path.join(ROOT, "benchmark/ext/duckdb/duckdb")
+        if os.path.exists(exe):
+            self.skipTest("a duckdb binary exists here; probe result depends on the CPU")
+        args = argparse.Namespace(threads=None)
+        with self.assertRaises(RuntimeError) as cm:
+            bench.build_bench(args, "duckdb_tpch", [])
+        self.assertIn("duckdb_tpch skipped", str(cm.exception))
+
+
 class Cases(unittest.TestCase):
     def args(self, **kw):
         base = dict(mem_policy="bind", sched=[], far_node=2, intervals="")

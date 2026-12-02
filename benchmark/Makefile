@@ -53,8 +53,12 @@ $(DUCKDB_EXT)/.tpch_installed:
 		rm -f "$(DUCKDB_DIR)/duckdb.tar.gz" && \
 		chmod +x "$(DUCKDB_BIN)"; \
 	fi
-	$(DUCKDB_BIN) -c "SET extension_directory = '$(DUCKDB_EXT)'; INSTALL tpch;"
-	@touch $@
+	@if ! "$(DUCKDB_BIN)" -c "select 1" >/dev/null 2>&1; then \
+		echo "warning: $(DUCKDB_BIN) cannot run on this CPU (the prebuilt CLI needs AVX2;"; \
+		echo "         check: grep -c avx2 /proc/cpuinfo). Skipping DuckDB: duckdb_tpch is unavailable."; \
+	else \
+		"$(DUCKDB_BIN)" -c "SET extension_directory = '$(DUCKDB_EXT)'; INSTALL tpch;" && touch $@; \
+	fi
 
 fetch: $(GAPBS_DIR)/Makefile $(XSBENCH_DIR)/openmp-threading/Makefile $(SCHBENCH_DIR)/Makefile $(DUCKDB_EXT)/.tpch_installed
 
