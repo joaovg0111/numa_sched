@@ -139,6 +139,31 @@ def print_baselines(folders, title):
             print(f"  {bench:<12} " + ", ".join(parts))
 
 
+def profile_medians(path):
+    """{comm: median MPKI over valid windows} and {comm: max threads}"""
+    by = {}
+    with open(path, newline="") as f:
+        for r in csv.DictReader(f):
+            try:
+                comm, mpki, thr = r["comm"], float(r["mpki"]), int(r["threads"])
+            except (KeyError, ValueError):
+                continue
+            d = by.setdefault(comm, {"m": [], "thr": 0})
+            if mpki >= 0:
+                d["m"].append(mpki)
+            d["thr"] = max(d["thr"], thr)
+    return by
+
+
+def suggest_band(by):
+    """(flex_below, strict_above) if pr's MPKI is below every other process's, else None."""
+    med = {k: statistics.median(v["m"]) for k, v in by.items() if v["m"]}
+    others = sorted(v for k, v in med.items() if k != "pr")
+    if "pr" in med and others and med["pr"] < others[0]:
+        return (med["pr"] * others[0]) ** 0.5, others[0]
+    return None
+
+
 def profile_summary(path):
     rows = []
     with open(path, newline="") as f:
@@ -181,9 +206,22 @@ def main(argv=None):
     ap.add_argument("results", nargs="?", default=None)
     ap.add_argument("--brief", action="store_true", help="only the verdict lines")
     ap.add_argument("--profile-only", action="store_true", help="only the profile section")
+    ap.add_argument("--suggest-m", action="store_true",
+                    help="print only 'flex_below,strict_above' for scx_numa -m (exit 2 if the profile has none)")
     a = ap.parse_args(argv)
     root = pick_results_dir(a.results)
     prof = os.path.join(root, "profile", "mpki.csv")
+
+    if a.suggest_m:
+        if not os.path.exists(prof):
+            print(f"no profile at {prof} (run: sudo tools/run_matrix.sh profile)", file=sys.stderr)
+            return 2
+        band = suggest_band(profile_medians(prof))
+        if not band:
+            print("the profile has no clean MPKI separation between pr and the other workloads", file=sys.stderr)
+            return 2
+        print(f"{band[0]:.2f},{band[1]:.2f}")
+        return 0
 
     if a.profile_only:
         if os.path.exists(prof):

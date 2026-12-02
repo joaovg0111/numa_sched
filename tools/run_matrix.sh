@@ -27,8 +27,9 @@
 #                    local+custom (local+cfs+custom from M3), scx_numa runs with -a, 3 repeats
 #                    (5 for the regression stage, which then runs only the custom schedulers)
 #   OUT REPEAT SCHED_REPEAT THREADS CASES NUMA_BENCHES NUMA_BIN SIMPLE STATS(0/1) EXTRA
-#   NUMA_OPTS        extra scx_numa options for the compared 'numa' case, e.g. "-A -m 1.5,4" or
-#                    "-C pr=flex" (M3 spill policy; empty = strict-only)
+#   NUMA_OPTS        extra scx_numa options for the compared 'numa' case (M3 spill policy; empty =
+#                    strict-only): "-A -m auto" (thresholds from the profile stage), "-A -m 1.5,4"
+#                    (explicit), "-C pr=flex" (force a class). Validated before the run starts.
 #   PREV_BIN         previous milestone binary (make -C schedulers/numa snapshot TAG=mN-1): adds a
 #                    paired 'custom_prev' case, so every run shows improvement/degradation vs it
 #   AA=1             also run scx_simple twice: the A/A pair measures the noise floor of the gate
@@ -81,6 +82,23 @@ valid_stage() { [[ $1 =~ ^(baseline|baseline-st|all|profile)$ ]] || is_milestone
 
 need_root() {
 	[[ $EUID -eq 0 || ${RUN_MATRIX_NO_ROOT_CHECK:-0} == 1 ]] || die "stage '$1' loads a scheduler: run with sudo"
+}
+
+# NUMA_OPTS: resolve "-m auto" from the profile stage, refuse placeholders, and let scx_numa itself
+# validate the options (-T parses them and exits without loading anything) before any run starts.
+resolve_numa_opts() {
+	local pair err
+	if [[ $NUMA_OPTS == *"-m auto"* ]]; then
+		pair=$(python3 tools/report.py "$OUT" --suggest-m) ||
+			die "-m auto needs a clean profile: run 'sudo tools/run_matrix.sh profile' first (see 'tools/run_matrix.sh report')"
+		NUMA_OPTS=${NUMA_OPTS//-m auto/-m $pair}
+		echo "[opts] -m auto -> -m $pair"
+	fi
+	[[ $NUMA_OPTS != *LOW* && $NUMA_OPTS != *HIGH* ]] ||
+		die "NUMA_OPTS='$NUMA_OPTS' contains a placeholder: use -m auto, or real numbers from the report"
+	if ! err=$("$NUMA_BIN" $NUMA_OPTS -T 2>&1 >/dev/null); then
+		die "scx_numa rejects NUMA_OPTS='$NUMA_OPTS': $err"
+	fi
 }
 
 need_scheds() {
@@ -265,7 +283,7 @@ stage_throughput() {   # $1 = milestone
 	if [[ $CASES == *cfs* ]]; then vs+=(--vs cfs); fi
 	if [[ $QUICK != 1 ]]; then vs+=(--vs custom_simple); fi
 	if (( n >= 3 )) && [[ -z $NUMA_OPTS ]]; then
-		echo "[warn] NUMA_OPTS is empty: scx_numa runs strict-only (no spill). Calibrate with the profile stage, then e.g. NUMA_OPTS='-A -m 1.5,4'" >&2
+		echo "[warn] NUMA_OPTS is empty: scx_numa runs strict-only (no spill). After the profile stage use NUMA_OPTS='-A -m auto'" >&2
 	fi
 	manifest "$ms-throughput"; build_sched_args throughput
 	for t in $THREADS; do
@@ -334,8 +352,12 @@ esac
 for s in "$@"; do valid_stage "$s" || { echo "unknown stage '$s'" >&2; usage; exit 1; }; done
 
 # Fail fast (before stopping anything or detaching) when a stage cannot work.
+checked=0
 for s in "$@"; do
-	if is_milestone "$s" || [[ $s == profile ]]; then need_root "$s"; need_scheds; fi
+	if is_milestone "$s" || [[ $s == profile ]]; then
+		need_root "$s"; need_scheds
+		if (( ! checked )); then resolve_numa_opts; checked=1; fi
+	fi
 done
 
 if [[ ${RUN_MATRIX_FOREGROUND:-0} != 1 ]]; then

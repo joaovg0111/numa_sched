@@ -9,7 +9,9 @@ cp "$here"/run_matrix.sh "$here"/detach.sh "$here"/host_threads.py "$tmp/tools/"
 printf '#!/bin/bash\necho "BENCH $*"\nsleep "${STUB_SLEEP:-0}"\n' > "$tmp/bench.py"
 printf 'import sys\nprint("COMPARE", *sys.argv[1:])\n' > "$tmp/tools/compare.py"
 printf '#!/bin/bash\n' | tee "$tmp/schedulers/numa/scx_numa" "$tmp/bin/scx_simple" "$tmp/prev_bin" >/dev/null
-printf 'import sys\nprint("REPORT", *sys.argv[1:])\n' > "$tmp/tools/report.py"
+printf 'import sys\nprint("1.50,4.00" if "--suggest-m" in sys.argv else "REPORT " + " ".join(sys.argv[1:]))\n' > "$tmp/tools/report.py"
+# the scheduler stub rejects options containing "badopt" when asked to validate them (-T)
+printf '#!/bin/bash\nif [[ "$*" == *badopt* && "$*" == *-T* ]]; then echo "bad option badopt" >&2; exit 1; fi\n' > "$tmp/schedulers/numa/scx_numa"
 chmod +x "$tmp"/bench.py "$tmp"/tools/compare.py "$tmp"/schedulers/numa/scx_numa "$tmp"/bin/scx_simple "$tmp"/prev_bin
 fail=0
 
@@ -69,6 +71,15 @@ expect multi-stage "$out" "m1_sched" "m1_t8" "done: m1-sched m1-throughput"
 out=$(env PATH="$tmp/bin:$PATH" OUT="$tmp/outrep" "$tmp/tools/run_matrix.sh" report --brief 2>&1)
 expect report-subcommand "$out" "REPORT $tmp/outrep --brief"
 out=$(rm_ -- m1-sched bogus-stage); expect bad-stage-in-list "$out" "unknown stage 'bogus-stage'"
+
+out=$(rm_ NUMA_OPTS="-A -m auto" -- m3-throughput)
+expect m-auto "$out" "[opts] -m auto -> -m 1.50,4.00" "numa=./schedulers/numa/scx_numa -A -m 1.50,4.00"
+out=$(rm_ NUMA_OPTS="-A -m LOW,HIGH" -- m3-throughput)
+expect placeholder-guard "$out" "contains a placeholder"
+grep -q "BENCH" <<<"$out" && { echo "FAIL placeholder-guard: a benchmark started"; fail=1; }
+out=$(rm_ NUMA_OPTS="-A badopt" -- m3-throughput)
+expect option-validation "$out" "scx_numa rejects NUMA_OPTS" "bad option badopt"
+grep -q "BENCH" <<<"$out" && { echo "FAIL option-validation: a benchmark started"; fail=1; }
 
 # detaching: returns immediately, keeps running, status sees it, log gets the output
 o="$tmp/outd"

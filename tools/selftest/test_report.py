@@ -88,6 +88,21 @@ class Report(unittest.TestCase):
             self.assertIn("single thread: pending", out)
             self.assertIn("pending (run: sudo tools/run_matrix.sh profile)", out)
 
+    def test_suggest_m_prints_only_the_pair(self):
+        with tempfile.TemporaryDirectory() as d:
+            build(d)
+            code, out = run(d, "--suggest-m")
+            self.assertEqual(code, 0)
+            self.assertEqual(out.strip(), "2.32,9.00")
+
+    def test_suggest_m_fails_without_a_clean_profile(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(run(d, "--suggest-m")[0], 2)            # no profile at all
+            os.makedirs(f"{d}/profile")
+            with open(f"{d}/profile/mpki.csv", "w") as f:
+                f.write("time_s,pid,comm,threads,home,mpki,class\n1,1,pr,16,0,5.0,strict\n1,2,bfs,16,0,2.0,strict\n")
+            self.assertEqual(run(d, "--suggest-m")[0], 2)            # pr is not the lowest
+
     def test_profile_only_and_no_separation(self):
         with tempfile.TemporaryDirectory() as d:
             os.makedirs(f"{d}/profile")
