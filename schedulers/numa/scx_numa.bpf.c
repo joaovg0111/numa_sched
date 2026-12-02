@@ -20,6 +20,9 @@
  *
  * Self-contained like numa_migr: needs only vmlinux.h and libbpf headers.
  */
+
+
+
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
@@ -174,15 +177,21 @@ static __always_inline s32 home_of(const struct task_struct *p)
 static __always_inline bool home_allowed(const struct task_struct *p, u32 node)
 {
 	u32 nd = node & (MAX_NODES - 1);
-	u32 i, n = node_ncpus[nd];
+	int i, n = node_ncpus[nd];
+	bool ok = false;
 
-	for (i = 0; i < MAX_NODE_CPUS; i++) {
-		if (i >= n)
+	if (n > MAX_NODE_CPUS)
+		n = MAX_NODE_CPUS;
+
+	bpf_for(i, 0, n) {
+		u32 idx = (u32)i & (MAX_NODE_CPUS - 1);
+
+		if (bpf_cpumask_test_cpu(node_cpus[nd][idx], p->cpus_ptr)) {
+			ok = true;
 			break;
-		if (bpf_cpumask_test_cpu(node_cpus[nd][i], p->cpus_ptr))
-			return true;
+		}
 	}
-	return false;
+	return ok;
 }
 
 /*
@@ -194,9 +203,12 @@ static __always_inline s32 pick_home_idle(const struct task_struct *p, u32 node,
 {
 	const struct cpumask *smt, *idle;
 	u32 nd = node & (MAX_NODES - 1);
-	u32 i, n = node_ncpus[nd];
+	int i, n = node_ncpus[nd];
 	bool prev_ok;
 	s32 cpu = -1;
+
+	if (n > MAX_NODE_CPUS)
+		n = MAX_NODE_CPUS;
 
 	smt = scx_bpf_get_idle_smtmask();
 	idle = scx_bpf_get_idle_cpumask();
@@ -208,32 +220,36 @@ static __always_inline s32 pick_home_idle(const struct task_struct *p, u32 node,
 	    scx_bpf_test_and_clear_cpu_idle(prev_cpu))
 		cpu = prev_cpu;
 
-	for (i = 0; i < MAX_NODE_CPUS && cpu < 0; i++) {
-		s32 c;
+	if (cpu < 0) {
+		bpf_for(i, 0, n) {
+			u32 idx = (u32)i & (MAX_NODE_CPUS - 1);
+			s32 c = node_cpus[nd][idx];
 
-		if (i >= n)
-			break;
-		c = node_cpus[nd][i];
-		if (bpf_cpumask_test_cpu(c, p->cpus_ptr) &&
-		    bpf_cpumask_test_cpu(c, smt) &&
-		    scx_bpf_test_and_clear_cpu_idle(c))
-			cpu = c;
+			if (bpf_cpumask_test_cpu(c, p->cpus_ptr) &&
+			    bpf_cpumask_test_cpu(c, smt) &&
+			    scx_bpf_test_and_clear_cpu_idle(c)) {
+				cpu = c;
+				break;
+			}
+		}
 	}
 
 	if (cpu < 0 && prev_ok && bpf_cpumask_test_cpu(prev_cpu, idle) &&
 	    scx_bpf_test_and_clear_cpu_idle(prev_cpu))
 		cpu = prev_cpu;
 
-	for (i = 0; i < MAX_NODE_CPUS && cpu < 0; i++) {
-		s32 c;
+	if (cpu < 0) {
+		bpf_for(i, 0, n) {
+			u32 idx = (u32)i & (MAX_NODE_CPUS - 1);
+			s32 c = node_cpus[nd][idx];
 
-		if (i >= n)
-			break;
-		c = node_cpus[nd][i];
-		if (bpf_cpumask_test_cpu(c, p->cpus_ptr) &&
-		    bpf_cpumask_test_cpu(c, idle) &&
-		    scx_bpf_test_and_clear_cpu_idle(c))
-			cpu = c;
+			if (bpf_cpumask_test_cpu(c, p->cpus_ptr) &&
+			    bpf_cpumask_test_cpu(c, idle) &&
+			    scx_bpf_test_and_clear_cpu_idle(c)) {
+				cpu = c;
+				break;
+			}
+		}
 	}
 
 	scx_bpf_put_idle_cpumask(idle);
@@ -246,19 +262,26 @@ static __always_inline s32 home_any_cpu(const struct task_struct *p, u32 node,
 					s32 prev_cpu)
 {
 	u32 nd = node & (MAX_NODES - 1);
-	u32 i, n = node_ncpus[nd];
+	int i, n = node_ncpus[nd];
+	s32 cpu = -1;
 
 	if (prev_cpu >= 0 && node_of(prev_cpu) == nd &&
 	    bpf_cpumask_test_cpu(prev_cpu, p->cpus_ptr))
 		return prev_cpu;
 
-	for (i = 0; i < MAX_NODE_CPUS; i++) {
-		if (i >= n)
+	if (n > MAX_NODE_CPUS)
+		n = MAX_NODE_CPUS;
+
+	bpf_for(i, 0, n) {
+		u32 idx = (u32)i & (MAX_NODE_CPUS - 1);
+		s32 c = node_cpus[nd][idx];
+
+		if (bpf_cpumask_test_cpu(c, p->cpus_ptr)) {
+			cpu = c;
 			break;
-		if (bpf_cpumask_test_cpu(node_cpus[nd][i], p->cpus_ptr))
-			return node_cpus[nd][i];
+		}
 	}
-	return -1;
+	return cpu;
 }
 
 static __always_inline u64 task_vtime(const struct task_struct *p, u32 node)
